@@ -46,11 +46,11 @@ DEFAULTS = {
     "interval_seconds": 15,
     "window_owners": ["Citrix Viewer"],
     "window_title_contains": "",
-    "region": [0, 0, 1, 1],
+    "region": [0, 0, 0.55, 0.95],
     "ocr_languages": ["zh-Hans", "en-US"],
     "name_keywords": ["DUD线上测试", "DUD线上", "线上测试"],
     "content_keywords": ["ZF-DA", "抽查", "这里是ZF"],
-    "alert_on_any_dud_message": False,
+    "alert_on_any_dud_message": True,
     "send_photo": True,
     "confirm_scans": 1,
     "alert_after_failures": 4,
@@ -431,7 +431,8 @@ def cmd_run(cfg, args):
                     text = ("🚨 DUD 抽查！\n对话：%s\n时间：%s\n预览：%s\n\n"
                             "尽快远程连 Mac：截云桌面右下角时间 + 回复 1") % (e["name"], e["time"], e["preview"][:200])
                 else:
-                    text = "📩 DUD 对话有新消息\n对话：%s\n时间：%s\n预览：%s" % (e["name"], e["time"], e["preview"][:200])
+                    text = ("📩 DUD 对话有新消息（不确定是不是抽查，看一眼截图）\n对话：%s\n时间：%s\n预览：%s\n"
+                            "如果是自己刚回的 1，可以忽略") % (e["name"], e["time"], e["preview"][:200] or "（没认出来，可能是图片或很短的消息）")
                 log.warning(text.replace("\n", " | "))
                 shot = keep_alert_shot(LAST_SHOT, cfg["keep_alert_shots"])
                 outbox.put(text, to_jpeg(shot) if cfg["send_photo"] else None)

@@ -10,12 +10,12 @@
   "window_owners": ["Citrix Viewer"],
   "window_title_contains": "",
   "_region": "只看窗口里的这块区域 [x, y, 宽, 高]，0~1 的比例，左上角为原点。[0, 0, 0.4, 1] 表示左边 40%。",
-  "region": [0, 0, 1, 1],
+  "region": [0, 0, 0.55, 0.95],
 
   "name_keywords": ["DUD线上测试", "DUD线上", "线上测试"],
   "content_keywords": ["ZF-DA", "抽查", "这里是ZF"],
   "_alert_on_any_dud_message": "true = DUD 对话里任何新消息都推（自己回的 1 也会推）；false = 只推带抽查关键词的",
-  "alert_on_any_dud_message": false,
+  "alert_on_any_dud_message": true,
 
   "send_photo": true,
   "confirm_scans": 1,
