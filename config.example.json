@@ -1,0 +1,28 @@
+{
+  "_说明": "复制一份为 config.json 再改。以下划线开头的键会被忽略。",
+
+  "bot_token": "在这里填 BotFather 给的 token",
+  "chat_id": "-100xxxxxxxxxx",
+  "proxy": "",
+
+  "interval_seconds": 15,
+
+  "window_owners": ["Citrix Viewer"],
+  "window_title_contains": "",
+  "_region": "只看窗口里的这块区域 [x, y, 宽, 高]，0~1 的比例，左上角为原点。[0, 0, 0.4, 1] 表示左边 40%。",
+  "region": [0, 0, 1, 1],
+
+  "name_keywords": ["DUD线上测试", "DUD线上", "线上测试"],
+  "content_keywords": ["ZF-DA", "抽查", "这里是ZF"],
+  "_alert_on_any_dud_message": "true = DUD 对话里任何新消息都推（自己回的 1 也会推）；false = 只推带抽查关键词的",
+  "alert_on_any_dud_message": false,
+
+  "send_photo": true,
+  "confirm_scans": 1,
+  "alert_after_failures": 4,
+  "require_name_visible": true,
+  "_heartbeat_hours": "每天这些整点推一条“监控运行中”，例如 [9, 21]；[] 表示不推",
+  "heartbeat_hours": [],
+  "seen_expire_hours": 20,
+  "keep_alert_shots": 50
+}
