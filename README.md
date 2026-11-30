@@ -45,13 +45,17 @@ cp config.example.json config.json     # 填 bot_token、chat_id、call_users
 
 值班状态会记住：Mac 重启或程序重启后，还是之前的状态。
 
-## 开机自动启动
+## 后台运行 / 开机自动启动
 
-1. 终端执行一次：`chmod +x ~/zf-check/start.sh ~/zf-check/zf-check.command`
-2. 系统设置 → 通用 → 登录项 →「登录时打开」点 **+**，选 `~/zf-check/zf-check.command`。
-3. 以后开机登录就会自动开一个终端窗口运行 zf-check，窗口可以最小化，**别关**。程序意外退出会自动重启。
+```bash
+./autostart.sh          # 生成 ~/Applications/zf-check.app 并加到登录项，按提示给它开「屏幕录制」权限
+./autostart.sh remove   # 取消开机启动
+./stop.sh               # 停止正在运行的 zf-check
+```
 
-为什么不用 launchd 在后台跑：截图需要「屏幕录制」权限，从终端启动可以直接用终端的权限，最稳。
+- 开机登录后在后台运行，不开终端窗口；程序意外退出会自动重启。
+- 同一时间只会有一个 zf-check 在跑（重复启动会自动退出），不会重复告警。
+- 临时手动后台运行：`nohup ./start.sh >/dev/null 2>&1 &`，日志看 `zfcheck.log`。
 
 注意：Mac 合盖会睡眠，收不到 `/on`，也没法截图。值班时屏幕要开着，Citrix 窗口在前面。
 
@@ -72,7 +76,9 @@ cp config.example.json config.json     # 填 bot_token、chat_id、call_users
 | 文件 | 作用 |
 |---|---|
 | `zfcheck.py` | 主程序 |
-| `start.sh` / `zf-check.command` | 常驻启动（自动重启）/ 双击或开机启动 |
+| `start.sh` / `stop.sh` | 常驻启动（自动重启）/ 停止 |
+| `autostart.sh` | 设置 / 取消开机自动启动 |
+| `zf-check.command` | 双击在终端里启动 |
 | `zfhelper.swift` | 列窗口 / OCR / 裁剪的小工具，第一次运行时自动编译到 `bin/zfhelper` |
 | `config.json` | 配置（从 example 复制，不会提交到 git） |
 | `state.json` | 已提醒记录、未确认告警 |

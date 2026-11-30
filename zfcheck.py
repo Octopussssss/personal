@@ -953,7 +953,25 @@ def cmd_test_call(cfg, args):
     print("如果没接到：确认这个账号给 @CallMeBot_txtbot 发过 /start；免费服务有时会排队几十秒。")
 
 
+_LOCK = None
+
+
+def single_instance():
+    """同一个目录只允许一个 run 在跑（手动启动 + 开机启动时避免重复告警）。"""
+    global _LOCK
+    import fcntl
+    _LOCK = open(os.path.join(BASE, ".zfcheck.lock"), "w")
+    try:
+        fcntl.flock(_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("zf-check 已经在运行了，这次不再启动。要重启的话先运行 ./stop.sh")
+        sys.exit(0)
+    _LOCK.write(str(os.getpid()))
+    _LOCK.flush()
+
+
 def cmd_run(cfg, args):
+    single_instance()
     ensure_helper()
     if not cfg["bot_token"] or not cfg["chat_id"]:
         sys.exit("先在 config.json 里填好 bot_token 和 chat_id")
