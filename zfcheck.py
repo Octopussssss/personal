@@ -21,6 +21,7 @@ DUD 抽查提醒（Mac 端）
 """
 
 import argparse
+import html
 import datetime
 import json
 import logging
@@ -376,9 +377,9 @@ class Outbox:
         self.cfg = cfg
         self.queue = []
 
-    def put(self, text, reply_to=None, photo=None, markup=None):
-        self.queue.append({"text": "%s\n[Mac %s]" % (text, hhmm()), "reply_to": reply_to, "photo": photo,
-                           "markup": markup})
+    def put(self, text, reply_to=None, photo=None, markup=None, html_extra=""):
+        body = html.escape(text) + (("\n" + html_extra) if html_extra else "") + "\n[Mac %s]" % hhmm()
+        self.queue.append({"text": body, "reply_to": reply_to, "photo": photo, "markup": markup})
         self.queue = self.queue[-20:]
         self.flush()
 
@@ -387,7 +388,8 @@ class Outbox:
             item = self.queue[0]
             try:
                 fields = {"chat_id": self.cfg["chat_id"], "reply_to_message_id": item["reply_to"],
-                          "allow_sending_without_reply": True, "reply_markup": item.get("markup")}
+                          "allow_sending_without_reply": True, "reply_markup": item.get("markup"),
+                          "parse_mode": "HTML"}
                 if item["photo"] and os.path.exists(item["photo"]):
                     fields["caption"] = item["text"][:1000]
                     tg_api(self.cfg, "sendPhoto", fields, {"photo": item["photo"]})
@@ -395,7 +397,7 @@ class Outbox:
                     fields["text"] = item["text"][:4000]
                     tg_api(self.cfg, "sendMessage", fields)
                 self.queue.pop(0)
-                log.info("已推送：%s", item["text"].splitlines()[0])
+                log.info("已推送：%s", html.unescape(item["text"].splitlines()[0]))
             except Exception as e:  # noqa: BLE001
                 log.warning("%s（还有 %d 条待发）", e, len(self.queue))
                 return
@@ -482,9 +484,9 @@ class Monitor:
 
     def send_alert(self, a):
         cfg = self.cfg
-        caption = a["text"]
-        if not a["silent"] and self.mentions():
-            caption += "\n" + self.mentions()
+        caption = html.escape(a["text"])
+        if not a["silent"] and self.mentions_html():
+            caption += "\n" + self.mentions_html()
         if a["needs_ack"]:
             caption += "\n\n%d 分钟内没人点「确认」会打电话催" % max(1, cfg["ack_timeout_seconds"] // 60)
         kb = keyboard(a["id"], a["needs_ack"])
@@ -502,7 +504,8 @@ class Monitor:
                     clock = crop_clock(cfg, a["shot"])
                 except Exception as e:  # noqa: BLE001
                     log.warning("时间截图失败：%s", e)
-            fields = {"chat_id": cfg["chat_id"], "reply_markup": kb, "disable_notification": a["silent"]}
+            fields = {"chat_id": cfg["chat_id"], "reply_markup": kb, "disable_notification": a["silent"],
+                      "parse_mode": "HTML"}
             if clock:
                 fields["caption"] = caption[:1000]
                 res = tg_api(cfg, "sendPhoto", fields, {"photo": clock})
@@ -521,8 +524,8 @@ class Monitor:
         a["closed"] = True
         if not a["sent"]:
             return
-        text = (a.get("caption") or a["text"]) + "\n\n" + note
-        fields = {"chat_id": self.cfg["chat_id"], "message_id": a["msg_id"],
+        text = (a.get("caption") or html.escape(a["text"])) + "\n\n" + html.escape(note)
+        fields = {"chat_id": self.cfg["chat_id"], "message_id": a["msg_id"], "parse_mode": "HTML",
                   "reply_markup": keyboard(a["id"], False) if keep_shot_button else {"inline_keyboard": []}}
         try:
             if a["photo"]:
@@ -561,13 +564,12 @@ class Monitor:
                 continue
             a["calls"] += 1
             a["last_call"] = now
-            who = self.mentions()
             targets = self.call_targets()
             label = KIND_LABEL.get(a["kind"], "告警")
             self.outbox.put("📞 %s 已经 %d 分钟没人确认（第 %d/%d 次催）%s"
                             % (label, int(age // 60), a["calls"], cfg["call_max_times"],
-                               ("\n" + who) if who else "") + ("\n📞 正在打电话" if targets else ""),
-                            reply_to=a["msg_id"])
+                               "\n📞 正在打电话" if targets else ""),
+                            reply_to=a["msg_id"], html_extra=self.mentions_html())
             for u in targets:
                 try:
                     phone_call(cfg, u, cfg["call_text"])
@@ -580,7 +582,7 @@ class Monitor:
         try:
             ups = tg_api(self.cfg, "getUpdates",
                          {"offset": self.state["update_offset"], "timeout": int(wait),
-                          "allowed_updates": ["callback_query", "message"]},
+                          "allowed_updates": ["callback_query", "message", "chat_member"]},
                          timeout=int(wait))
         except Exception as e:  # noqa: BLE001
             log.warning("收按钮消息失败：%s", e)
@@ -589,6 +591,7 @@ class Monitor:
         for u in ups:
             self.state["update_offset"] = u["update_id"] + 1
             try:
+                self.learn_members(u)
                 if "callback_query" in u:
                     self.on_callback(u["callback_query"])
                 elif "message" in u:
@@ -649,13 +652,61 @@ class Monitor:
                 self.ask_add()
         elif cmd == "/del":
             users = [norm_user(u) for u in USER_RE.findall(args)]
-            for u in users:
-                self.del_duty(u)
-            self.send_settings("已删除：%s" % " ".join(users) if users else "用法：/del @用户名")
+            done = [u for u in users if self.del_duty(u)]
+            self.send_settings("已删除：%s" % " ".join(done) if done else "用法：/del @用户名（名单里要有这个人）")
         elif cmd == "/duty":
             self.send_settings()
         elif cmd.startswith("/"):
             self.run_command(cmd[1:], who, m.get("message_id"))
+
+    # ---------- 群成员（Bot API 拿不到完整成员列表，只能记住“露过面”的人）
+
+    @property
+    def members(self):
+        return self.state.setdefault("members", {})
+
+    def remember(self, user):
+        if not user or user.get("is_bot"):
+            return
+        uid = str(user["id"])
+        name = " ".join(x for x in (user.get("first_name"), user.get("last_name")) if x) or user.get("username") or uid
+        self.members[uid] = {"id": user["id"], "name": name, "username": user.get("username") or "",
+                             "seen": time.time()}
+        # 手动按用户名加的值班人员，认出来以后补上 id（这样没用户名也能 @）
+        un = ("@" + user["username"]).lower() if user.get("username") else None
+        for d in self.duty:
+            if not d.get("id") and un and (d.get("user") or "").lower() == un:
+                d["id"], d["name"] = user["id"], name
+
+    def forget(self, user):
+        if user:
+            self.members.pop(str(user.get("id")), None)
+
+    def learn_members(self, u):
+        m = u.get("message")
+        if m and self.right_chat(m.get("chat")):
+            self.remember(m.get("from"))
+            for x in m.get("new_chat_members") or []:
+                self.remember(x)
+            if m.get("left_chat_member"):
+                self.forget(m["left_chat_member"])
+        cq = u.get("callback_query")
+        if cq and self.right_chat((cq.get("message") or {}).get("chat")):
+            self.remember(cq.get("from"))
+        cm = u.get("chat_member")
+        if cm and self.right_chat(cm.get("chat")):
+            nm = cm.get("new_chat_member") or {}
+            if nm.get("status") in ("left", "kicked"):
+                self.forget(nm.get("user"))
+            else:
+                self.remember(nm.get("user"))
+
+    def load_admins(self):
+        try:
+            for adm in tg_api(self.cfg, "getChatAdministrators", {"chat_id": self.cfg["chat_id"]}):
+                self.remember(adm.get("user"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("读取群管理员失败：%s", e)
 
     # ---------- 值班人员
 
@@ -663,62 +714,106 @@ class Monitor:
     def duty(self):
         return self.state.setdefault("duty", [])
 
+    @staticmethod
+    def dkey(d):
+        return "i%d" % d["id"] if d.get("id") else d.get("user", "")
+
+    def find_duty(self, key):
+        for d in self.duty:
+            if self.dkey(d).lower() == key.lower() or (d.get("user") or "").lower() == key.lower():
+                return d
+        return None
+
+    def label(self, d):
+        if d.get("id"):
+            m = self.members.get(str(d["id"])) or {}
+            name = m.get("name") or d.get("name") or str(d["id"])
+            un = m.get("username") or (d.get("user") or "").lstrip("@")
+            return name + (" @" + un if un and un != name else "")
+        return d.get("user", "?")
+
+    def call_user(self, d):
+        """CallMeBot 要用户名或手机号。"""
+        if d.get("user", "").startswith("+"):
+            return d["user"]
+        if d.get("id"):
+            un = (self.members.get(str(d["id"])) or {}).get("username")
+            if un:
+                return "@" + un
+        return d.get("user") if (d.get("user") or "").startswith("@") else None
+
+    def mentions_html(self):
+        if not self.duty:
+            return html.escape(mention_text(self.cfg))
+        out = []
+        for d in self.duty:
+            if d.get("id"):
+                m = self.members.get(str(d["id"])) or {}
+                text = ("@" + m["username"]) if m.get("username") else (m.get("name") or d.get("name") or "值班")
+                out.append('<a href="tg://user?id=%d">%s</a>' % (d["id"], html.escape(text)))
+            elif (d.get("user") or "").startswith("@"):
+                out.append(html.escape(d["user"]))
+        return " ".join(out)
+
     def mentions(self):
-        """群里要 @ 的人：值班名单里的 @用户名；名单为空时用 config 的 mention_users / call_users。"""
-        users = [d["user"] for d in self.duty if d["user"].startswith("@")]
-        return " ".join(users) if self.duty else mention_text(self.cfg)
+        if not self.duty:
+            return mention_text(self.cfg)
+        return "、".join(self.label(d) for d in self.duty)
 
     def call_targets(self):
         if self.duty:
-            return [d["user"] for d in self.duty if d.get("call")]
+            return [u for u in (self.call_user(d) for d in self.duty if d.get("call")) if u]
         return list(self.cfg["call_users"])
-
-    def find_duty(self, user):
-        for d in self.duty:
-            if d["user"].lower() == user.lower():
-                return d
-        return None
 
     def add_duty(self, users, who=""):
         added = []
         for u in users:
             u = norm_user(u)
-            if not self.find_duty(u):
-                self.duty.append({"user": u, "call": True})
-                added.append(u)
+            if self.find_duty(u):
+                continue
+            entry = {"user": u, "call": True}
+            for m in self.members.values():
+                if m.get("username") and "@" + m["username"].lower() == u.lower():
+                    entry.update(id=m["id"], name=m["name"])
+            self.duty.append(entry)
+            added.append(u)
         if added:
             log.info("%s 添加值班人员：%s", who, added)
             self.save()
         self.send_settings(("已添加：%s" % " ".join(added)) if added else "没有新加的人（已经在名单里，或者格式不对）")
 
-    def del_duty(self, user):
-        d = self.find_duty(user)
+    def del_duty(self, key):
+        d = self.find_duty(key)
         if d:
             self.duty.remove(d)
-            log.info("删除值班人员：%s", user)
             self.save()
+            return True
+        return False
 
     def settings_view(self, note=""):
-        lines = ["⚙️ 值班人员"]
+        lines = ["⚙️ 值班人员：点名字 ✅ 勾选 / ⬜ 取消，点 📞 切换是否打电话"]
         if note:
             lines.append("（%s）" % note)
-        if not self.duty:
-            lines.append("名单是空的：告警不会 @ 任何人，也不会打电话")
-        for i, d in enumerate(self.duty, 1):
-            if d["user"].startswith("+"):
-                mode = "📞 只打电话（手机号没法 @）" if d.get("call") else "🔕 不打电话（手机号没法 @，等于不提醒）"
-            else:
-                mode = "📞 @ + 打电话" if d.get("call") else "🔕 只 @，不打电话"
-            lines.append("%d. %s  %s" % (i, d["user"], mode))
-        lines.append("\n点名字切换「打电话 / 只 @」；打电话需要本人先给真正的 @CallMeBot_txtbot 发 /start")
+        lines.append("当前：%s" % (self.mentions() if self.duty else "没人（告警不会 @，也不会打电话）"))
         rows = []
         for d in self.duty:
-            u = d["user"]
-            rows.append([{"text": ("📞 " if d.get("call") else "🔕 ") + u, "callback_data": "set:call:" + u},
-                         {"text": "❌ 删除", "callback_data": "set:del:" + u}])
-        rows.append([{"text": "🙋 加上我", "callback_data": "set:me"},
-                     {"text": "➕ 添加", "callback_data": "set:add"}])
-        rows.append([{"text": "🔄 只留我", "callback_data": "set:only"},
+            cu = self.call_user(d)
+            call_btn = ("📞 打电话" if d.get("call") else "🔕 不打电话") if cu else "🚫 没用户名"
+            rows.append([{"text": "✅ " + self.label(d)[:28], "callback_data": "set:t:" + self.dkey(d)},
+                         {"text": call_btn, "callback_data": "set:c:" + self.dkey(d)}])
+        others = [m for m in self.members.values() if not self.find_duty("i%d" % m["id"])]
+        others.sort(key=lambda m: -m.get("seen", 0))
+        for m in others[:30]:
+            text = m["name"] + (" @" + m["username"] if m.get("username") else "")
+            rows.append([{"text": "⬜ " + text[:30], "callback_data": "set:t:i%d" % m["id"]}])
+        if not self.members:
+            lines.append("\nBot 还不认识群里的人：点「📣 让大家报到」，或者把 Bot 设成管理员")
+        else:
+            lines.append("\n列表里只有 Bot 见过的人（说过话、点过按钮、管理员）。少了人就点「📣 让大家报到」")
+        lines.append("打电话需要本人先给真正的 @CallMeBot_txtbot 发 /start")
+        rows.append([{"text": "📣 让大家报到", "callback_data": "set:roll"},
+                     {"text": "🔄 刷新", "callback_data": "set:refresh"}])
+        rows.append([{"text": "➕ 按用户名/手机号添加", "callback_data": "set:add"},
                      {"text": "🗑 清空", "callback_data": "set:clear"}])
         rows.append([{"text": "⬅️ 返回菜单", "callback_data": "cmd:menu"}])
         return "\n".join(lines), {"inline_keyboard": rows}
@@ -741,18 +836,20 @@ class Monitor:
         try:
             r = tg_api(self.cfg, "sendMessage", {
                 "chat_id": self.cfg["chat_id"],
-                "text": "回复这条消息，输入要添加的值班人员用户名（多个用空格隔开），例如：@han20211 @abc_123",
+                "text": "回复这条消息，输入用户名或手机号（多个用空格隔开），例如：@han20211 +84901234567",
                 "reply_markup": {"force_reply": True, "input_field_placeholder": "@用户名"}})
             self.state["pending_add"] = r["message_id"]
         except TgError as e:
             log.warning("发送添加提示失败：%s", e)
 
+    def roll_call(self):
+        self.outbox.put("📣 值班人员报到：请点下面的按钮，Bot 就能认识你，之后可以在「⚙️ 值班人员」里直接勾选",
+                        markup={"inline_keyboard": [[{"text": "🙋 我在", "callback_data": "set:here"},
+                                                     {"text": "✅ 我来值班", "callback_data": "set:me"}]]})
+
     def on_settings(self, cq, arg, frm, message_id):
-        sub, _, user = arg.partition(":")
-        me = ("@" + frm["username"]) if frm.get("username") else None
-        if sub in ("me", "only") and not me:
-            self.answer(cq, "你的 Telegram 还没设置用户名，没法被 @。先到 设置 → 用户名 设一个", alert=True)
-            return
+        sub, _, key = arg.partition(":")
+        note, edit = "", True
         if sub == "view":
             self.answer(cq, "")
             self.send_settings()
@@ -761,32 +858,53 @@ class Monitor:
             self.answer(cq, "")
             self.ask_add()
             return
-        note = ""
+        if sub == "roll":
+            self.answer(cq, "")
+            self.roll_call()
+            return
+        if sub == "here":
+            self.answer(cq, "Bot 已经认识你了，可以在「值班人员」里勾选你")
+            self.save()
+            return
         if sub == "me":
-            if self.find_duty(me):
-                note = "%s 已经在名单里" % me
-            else:
-                self.duty.append({"user": me, "call": True})
-                note = "已添加 %s" % me
-        elif sub == "only":
-            keep = self.find_duty(me) or {"user": me, "call": True}
-            self.state["duty"] = [keep]
-            note = "现在只有 %s 值班" % me
-        elif sub == "del":
-            self.del_duty(user)
-            note = "已删除 %s" % user
-        elif sub == "call":
-            d = self.find_duty(user)
+            key, edit = "i%d" % frm["id"], False
+            if self.find_duty(key):
+                self.answer(cq, "你已经在值班名单里了")
+                return
+            sub = "t"
+        if sub == "t":
+            d = self.find_duty(key)
+            if d:
+                self.duty.remove(d)
+                note = "已取消 %s" % self.label(d)
+            elif key.startswith("i") and key[1:].isdigit():
+                m = self.members.get(key[1:]) or {}
+                d = {"id": int(key[1:]), "name": m.get("name", ""), "call": True}
+                if m.get("username"):
+                    d["user"] = "@" + m["username"]
+                self.duty.append(d)
+                note = "已加入 %s" % self.label(d)
+        elif sub == "c":
+            d = self.find_duty(key)
+            if d and not self.call_user(d):
+                self.answer(cq, "这个人没有 Telegram 用户名，CallMeBot 打不了电话，只能 @", alert=True)
+                return
             if d:
                 d["call"] = not d.get("call")
-                note = "%s：%s" % (user, "@ + 打电话" if d["call"] else "只 @，不打电话")
+                note = "%s：%s" % (self.label(d), "打电话" if d["call"] else "不打电话")
+        elif sub == "refresh":
+            self.load_admins()
+            note = "已刷新，Bot 认识 %d 人" % len(self.members)
         elif sub == "clear":
             self.state["duty"] = []
             note = "已清空"
         log.info("值班人员设置（%s）：%s", frm.get("first_name", ""), note)
         self.save()
         self.answer(cq, note)
-        self.edit_settings(message_id, note)
+        if edit:
+            self.edit_settings(message_id, note)
+        else:
+            self.send_settings(note)
 
     def run_command(self, cmd, who, reply_to):
         if cmd in ("on", "start_duty"):
@@ -1000,6 +1118,7 @@ class Monitor:
             tg_api(cfg, "setMyCommands", {"commands": BOT_COMMANDS})
         except Exception as e:  # noqa: BLE001
             log.warning("设置命令菜单失败：%s", e)
+        self.load_admins()
         if self.enabled:
             self.keep_display_on(True)
         self.outbox.put("🤖 zf-check 已启动（%s）\n%s" % (socket.gethostname(), self.status_text()), markup=MENU)
