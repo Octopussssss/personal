@@ -1,5 +1,5 @@
 {
-  "_说明": "复制一份为 config.json 再改。以下划线开头的键会被忽略。",
+  "_说明": "复制一份为 config.json 再改。以下划线开头的键会被忽略；没写的键用程序里的默认值。",
 
   "bot_token": "在这里填 BotFather 给的 token",
   "chat_id": "-100xxxxxxxxxx",
@@ -9,20 +9,32 @@
 
   "window_owners": ["Citrix Viewer"],
   "window_title_contains": "",
-  "_region": "只看窗口里的这块区域 [x, y, 宽, 高]，0~1 的比例，左上角为原点。[0, 0, 0.4, 1] 表示左边 40%。",
+  "_region": "识别范围 [x, y, 宽, 高]，0~1 的比例，左上角为原点。默认只看左边的对话列表，不含底部任务栏。",
   "region": [0, 0, 0.55, 0.95],
+  "_clock_region": "随告警发送的时间截图范围，默认是右下角任务栏的时间+日期。debug 会生成 shots/debug-clock.png 方便调。",
+  "clock_region": [0.82, 0.95, 0.18, 0.05],
 
   "name_keywords": ["DUD线上测试", "DUD线上", "线上测试"],
   "content_keywords": ["ZF-DA", "抽查", "这里是ZF"],
-  "_alert_on_any_dud_message": "true = DUD 对话里任何新消息都推（自己回的 1 也会推）；false = 只推带抽查关键词的",
+  "_alert_on_any_dud_message": "true = DUD 对话里别人发的任何新消息都推（自己发的会自动识别 ✓✓ 跳过）",
   "alert_on_any_dud_message": true,
 
   "send_photo": true,
-  "confirm_scans": 1,
+  "send_full_screenshot": true,
+
+  "_ack": "告警发出后多少秒没人点「确认」就开始催 + 打电话；之后每 call_repeat_seconds 再催一次，最多 call_max_times 次",
+  "ack_timeout_seconds": 180,
+  "_call_users": "要打电话的 Telegram 用户名（或带国际区号的手机号），每个人都要先给 @CallMeBot_txtbot 发一次 /start",
+  "call_users": [],
+  "call_lang": "cmn-CN-Standard-A",
+  "call_text": "值班抽查提醒，请尽快回复",
+  "call_repeat_seconds": 120,
+  "call_max_times": 5,
+  "alert_expire_minutes": 60,
+
   "alert_after_failures": 4,
-  "require_name_visible": true,
+  "ack_failure_alerts": true,
+
   "_heartbeat_hours": "每天这些整点推一条“监控运行中”，例如 [9, 21]；[] 表示不推",
-  "heartbeat_hours": [],
-  "seen_expire_hours": 20,
-  "keep_alert_shots": 50
+  "heartbeat_hours": []
 }

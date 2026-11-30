@@ -4,14 +4,18 @@
 DUD 抽查提醒（Mac 端）
 
 定时截取 Citrix 窗口 → macOS Vision OCR → 在 Telegram 对话列表里找
-“DUD线上测试” 的新抽查消息 → 用 Telegram Bot 推送到指定群。
+“DUD线上测试” 的新抽查消息 → 用 Telegram Bot 推送到指定群：
+  - 附云桌面右下角时间截图 + 整个窗口截图
+  - 带「✅ 确认」「📸 重新截时间」按钮
+  - 一定时间没人点确认 → 群里 @ 人催 + 通过 CallMeBot 打 Telegram 语音电话
 只做提醒，不碰值班账号，不在云桌面里运行任何东西。
 
 用法：
-  python3 zfcheck.py windows     列出窗口，确认 Citrix 窗口的名字
-  python3 zfcheck.py debug       截一次图 + OCR + 打印识别结果（不推送）
-  python3 zfcheck.py test-push   往群里发一条测试消息（带上次 debug 的截图）
-  python3 zfcheck.py run         常驻监控
+  python3 zfcheck.py windows      列出窗口，确认 Citrix 窗口的名字
+  python3 zfcheck.py debug        截一次图 + OCR + 时间截图，打印结果（不推送）
+  python3 zfcheck.py test-push    往群里发一条测试消息（带 debug 的时间截图）
+  python3 zfcheck.py test-call    给 call_users 打一次测试电话
+  python3 zfcheck.py run          常驻监控（加 --test-alert 启动时发一条测试告警）
 
 只用 Python 3.9 标准库 + 系统自带的 screencapture / sips / curl / swiftc。
 """
@@ -27,6 +31,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 from logging.handlers import RotatingFileHandler
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -36,31 +41,50 @@ HELPER_BIN = os.path.join(BASE, "bin", "zfhelper")
 STATE_PATH = os.path.join(BASE, "state.json")
 SHOTS_DIR = os.path.join(BASE, "shots")
 LAST_SHOT = os.path.join(SHOTS_DIR, "last.png")
+FRESH_SHOT = os.path.join(SHOTS_DIR, "fresh.png")
 DEBUG_SHOT = os.path.join(SHOTS_DIR, "debug.png")
 LOG_PATH = os.path.join(BASE, "zfcheck.log")
 
 DEFAULTS = {
+    # Telegram
     "bot_token": "",
     "chat_id": "",
     "proxy": "",
+    # 截图 / 识别
     "interval_seconds": 15,
     "window_owners": ["Citrix Viewer"],
     "window_title_contains": "",
     "region": [0, 0, 0.55, 0.95],
+    "clock_region": [0.82, 0.95, 0.18, 0.05],
     "ocr_languages": ["zh-Hans", "en-US"],
     "name_keywords": ["DUD线上测试", "DUD线上", "线上测试"],
     "content_keywords": ["ZF-DA", "抽查", "这里是ZF"],
     "alert_on_any_dud_message": True,
     "send_photo": True,
+    "send_full_screenshot": True,
     "confirm_scans": 1,
-    "alert_after_failures": 4,
     "require_name_visible": True,
+    # 确认 / 催促 / 电话
+    "ack_timeout_seconds": 180,
+    "call_users": [],
+    "call_lang": "cmn-CN-Standard-A",
+    "call_text": "值班抽查提醒，请尽快回复",
+    "call_repeat_seconds": 120,
+    "call_max_times": 5,
+    "alert_expire_minutes": 60,
+    "self_reply_window_minutes": 30,
+    # 监控异常
+    "alert_after_failures": 4,
+    "ack_failure_alerts": True,
+    # 其他
     "heartbeat_hours": [],
     "seen_expire_hours": 20,
     "keep_alert_shots": 50,
 }
 
 TIME_RE = re.compile(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)")
+# Telegram 列表里自己发的最后一条消息，时间前面有 ✓✓，OCR 常读成 W / VV / ✓ 之类
+OWN_MARK_RE = re.compile(r"(W|VV|V|W/|//|✓|✔|√|✓|✔)$", re.I)
 
 log = logging.getLogger("zfcheck")
 
@@ -69,7 +93,11 @@ class Unhealthy(Exception):
     """监控本身出了问题（窗口不见了、截图是黑的……）。"""
 
 
-# ---------------------------------------------------------------- 基础工具
+class TgError(Exception):
+    pass
+
+
+# ================================================================ 基础工具
 
 def setup_logging(to_file):
     log.setLevel(logging.INFO)
@@ -100,12 +128,18 @@ def norm(s):
 
 
 def find_time(text):
+    """返回 (HH:MM, 时间前面的文字)。"""
+    t = norm(text)
     last = None
-    for m in TIME_RE.finditer(norm(text)):
+    for m in TIME_RE.finditer(t):
         last = m
     if not last:
-        return None
-    return "%02d:%s" % (int(last.group(1)), last.group(2))
+        return None, ""
+    return "%02d:%s" % (int(last.group(1)), last.group(2)), t[:last.start()]
+
+
+def hhmm(ts=None):
+    return datetime.datetime.fromtimestamp(ts or time.time()).strftime("%H:%M:%S")
 
 
 def ensure_helper():
@@ -114,7 +148,7 @@ def ensure_helper():
     if not shutil.which("swiftc"):
         sys.exit("找不到 swiftc。请先安装 Xcode Command Line Tools：xcode-select --install")
     os.makedirs(os.path.dirname(HELPER_BIN), exist_ok=True)
-    log.info("第一次运行，正在编译 zfhelper（大概 10–30 秒）……")
+    log.info("正在编译 zfhelper（大概 10–30 秒）……")
     r = subprocess.run(["swiftc", "-O", HELPER_SRC, "-o", HELPER_BIN],
                        capture_output=True, text=True)
     if r.returncode != 0:
@@ -123,13 +157,13 @@ def ensure_helper():
 
 
 def helper(*args, timeout=60):
-    r = subprocess.run([HELPER_BIN] + list(args), capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run([HELPER_BIN] + [str(a) for a in args], capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError("zfhelper %s 失败：%s" % (args[0], r.stderr.strip()))
     return json.loads(r.stdout)
 
 
-# ---------------------------------------------------------------- 截图 + OCR
+# ================================================================ 截图 + OCR
 
 def list_windows():
     return helper("windows")
@@ -165,6 +199,28 @@ def capture(win, path):
         raise Unhealthy("截图失败：%s" % (r.stderr.strip() or "没有生成图片，检查一下“屏幕录制”权限"))
 
 
+def capture_now(cfg, path):
+    win = find_window(cfg)
+    if not win:
+        raise Unhealthy("找不到 Citrix 窗口")
+    capture(win, path)
+    return path
+
+
+def crop_clock(cfg, src):
+    dst = os.path.splitext(src)[0] + "-clock.png"
+    x, y, w, h = cfg["clock_region"]
+    helper("crop", src, dst, x, y, w, h)
+    return dst
+
+
+def to_jpeg(png):
+    jpg = os.path.splitext(png)[0] + ".jpg"
+    r = subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "75",
+                        "-Z", "2000", png, "--out", jpg], capture_output=True, text=True, timeout=30)
+    return jpg if r.returncode == 0 and os.path.exists(jpg) else png
+
+
 def ocr(path, cfg):
     res = helper("ocr", path, ",".join(cfg["ocr_languages"]))
     x0, y0, rw, rh = cfg["region"]
@@ -183,7 +239,7 @@ def ocr(path, cfg):
 def analyze(lines, cfg):
     """
     在对话列表里找 “DUD线上测试X” 这一行：
-      - 同一行右边的 HH:MM 是最后一条消息的时间
+      - 同一行右边的 HH:MM 是最后一条消息的时间；前面有 ✓✓ 说明是自己发的
       - 下面一两行是消息预览
     返回 (events, found_name)。
     """
@@ -194,18 +250,26 @@ def analyze(lines, cfg):
         if not any(k in l["norm"] for k in name_kws):
             continue
         h = max(l["h"], 0.005)
+        same_row = lambda o: abs(o["cy"] - l["cy"]) <= 0.7 * max(h, o["h"])  # noqa: E731
 
         # 同一行、在名字右边、很短的文字 → 时间
-        t, t_x = None, None
+        t, t_x, prefix = None, None, ""
         for j, o in enumerate(lines):
-            if j == i or o["x"] <= l["x"] or len(o["norm"]) > 8:
+            if j == i or o["x"] <= l["x"] or len(o["norm"]) > 9 or not same_row(o):
                 continue
-            if abs(o["cy"] - l["cy"]) <= 0.7 * max(h, o["h"]):
-                tt = find_time(o["text"])
-                if tt and (t_x is None or o["x"] > t_x):
-                    t, t_x = tt, o["x"]
+            tt, pre = find_time(o["text"])
+            if tt and (t_x is None or o["x"] > t_x):
+                t, t_x, prefix = tt, o["x"], pre
         if t is None:
-            t = find_time(l["text"])
+            t, _ = find_time(l["text"])
+
+        # 时间左边紧挨着的小符号（✓✓ 被单独识别的情况）
+        own = bool(prefix and OWN_MARK_RE.search(prefix))
+        if t_x is not None and not own:
+            for o in lines:
+                if same_row(o) and o["x"] < t_x and t_x - (o["x"] + o["w"]) < 0.02 \
+                        and len(o["norm"]) <= 3 and not re.search(r"\d", o["norm"]) and OWN_MARK_RE.search(o["norm"]):
+                    own = True
 
         # 名字下面一两行 → 预览
         prev = []
@@ -220,73 +284,442 @@ def analyze(lines, cfg):
         events.append({
             "name": l["text"].strip(),
             "time": t,
+            "own": own,
             "preview": preview,
+            # 预览里有抽查关键词就一定是对方发的（自己不会打 ZF-DA），优先于 ✓✓ 判断
             "is_check": any(k in blob for k in content_kws),
             "y": round(l["cy"], 3),
         })
     return events, bool(events)
 
 
-# ---------------------------------------------------------------- 推送
+# ================================================================ Telegram / 电话
 
-def to_jpeg(png):
-    jpg = os.path.splitext(png)[0] + ".jpg"
-    r = subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "75",
-                        "-Z", "2000", png, "--out", jpg], capture_output=True, text=True, timeout=30)
-    return jpg if r.returncode == 0 and os.path.exists(jpg) else png
-
-
-def tg_send(cfg, text, photo=None):
+def tg_api(cfg, method, fields=None, files=None, timeout=30):
     if not cfg["bot_token"] or not cfg["chat_id"]:
-        raise RuntimeError("config.json 里还没填 bot_token / chat_id")
-    method = "sendPhoto" if photo else "sendMessage"
+        raise TgError("config.json 里还没填 bot_token / chat_id")
     url = "https://api.telegram.org/bot%s/%s" % (cfg["bot_token"], method)
-    cmd = ["curl", "-sS", "--max-time", "30", "-X", "POST", url,
-           "--form-string", "chat_id=%s" % cfg["chat_id"]]
+    cmd = ["curl", "-sS", "--max-time", str(timeout + 15), "-X", "POST", url]
     if cfg.get("proxy"):
         cmd += ["-x", cfg["proxy"]]
-    if photo:
-        cmd += ["-F", "photo=@%s" % photo, "--form-string", "caption=" + text[:1000]]
-    else:
-        cmd += ["--form-string", "text=" + text[:4000]]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    for k, v in (fields or {}).items():
+        if v is None:
+            continue
+        if isinstance(v, bool):
+            v = "true" if v else "false"
+        elif isinstance(v, (dict, list)):
+            v = json.dumps(v, ensure_ascii=False)
+        cmd += ["--form-string", "%s=%s" % (k, v)]
+    for k, p in (files or {}).items():
+        cmd += ["-F", '%s=@"%s"' % (k, p)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 20)
     try:
         resp = json.loads(r.stdout)
     except ValueError:
-        resp = {}
+        raise TgError("Telegram %s 请求失败：%s" % (method, (r.stderr.strip() or r.stdout.strip())[:300]))
     if not resp.get("ok"):
-        detail = resp.get("description") or r.stderr.strip() or r.stdout.strip()
-        raise RuntimeError("推送失败：%s" % detail[:300])
+        raise TgError("Telegram %s 失败：%s" % (method, resp.get("description", "")[:300]))
+    return resp["result"]
+
+
+def phone_call(cfg, user, text):
+    """通过 CallMeBot 打 Telegram 语音电话（对方要先给 @CallMeBot_txtbot 发过 /start）。"""
+    q = urllib.parse.urlencode({"user": user, "text": text[:250], "lang": cfg["call_lang"],
+                                "rpt": 2, "cc": "missed"})
+    cmd = ["curl", "-sS", "--max-time", "60", "https://api.callmebot.com/start.php?" + q]
+    if cfg.get("proxy"):
+        cmd[1:1] = ["-x", cfg["proxy"]]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=70)
+    body = re.sub(r"<[^>]+>", " ", r.stdout)
+    body = re.sub(r"\s+", " ", body).strip()
+    log.info("打电话给 %s：%s", user, (body or r.stderr.strip())[:200])
+    return r.returncode == 0
 
 
 class Outbox:
-    """推送失败就排队，下一轮再发；照片发不出去 3 次就只发文字。"""
+    """普通通知（启动、恢复、心跳……）：失败就排队，下一轮再发。"""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.queue = []
 
-    def put(self, text, photo=None):
-        stamp = datetime.datetime.now().strftime("%m-%d %H:%M:%S")
-        self.queue.append({"text": "%s\n[Mac %s]" % (text, stamp), "photo": photo, "tries": 0})
+    def put(self, text, reply_to=None, photo=None):
+        self.queue.append({"text": "%s\n[Mac %s]" % (text, hhmm()), "reply_to": reply_to, "photo": photo})
         self.queue = self.queue[-20:]
         self.flush()
 
     def flush(self):
         while self.queue:
             item = self.queue[0]
-            photo = item["photo"] if item["photo"] and item["tries"] < 3 and os.path.exists(item["photo"]) else None
             try:
-                tg_send(self.cfg, item["text"], photo)
+                fields = {"chat_id": self.cfg["chat_id"], "reply_to_message_id": item["reply_to"],
+                          "allow_sending_without_reply": True}
+                if item["photo"] and os.path.exists(item["photo"]):
+                    fields["caption"] = item["text"][:1000]
+                    tg_api(self.cfg, "sendPhoto", fields, {"photo": item["photo"]})
+                else:
+                    fields["text"] = item["text"][:4000]
+                    tg_api(self.cfg, "sendMessage", fields)
                 self.queue.pop(0)
                 log.info("已推送：%s", item["text"].splitlines()[0])
-            except Exception as e:
-                item["tries"] += 1
+            except Exception as e:  # noqa: BLE001
                 log.warning("%s（还有 %d 条待发）", e, len(self.queue))
                 return
 
 
-# ---------------------------------------------------------------- 状态
+# ================================================================ 告警（带确认按钮）
+
+KIND_LABEL = {"check": "🚨 DUD 抽查", "msg": "📩 DUD 新消息", "fail": "⚠️ 监控异常", "test": "🧪 测试告警"}
+
+
+def keyboard(aid, with_ack=True):
+    rows = []
+    if with_ack:
+        rows.append([{"text": "✅ 确认（停止催促）", "callback_data": "ack:" + aid}])
+    rows.append([{"text": "📸 重新截云桌面时间", "callback_data": "shot:" + aid}])
+    return {"inline_keyboard": rows}
+
+
+class Monitor:
+    def __init__(self, cfg, args):
+        self.cfg = cfg
+        self.args = args
+        self.state = load_state()
+        self.state.setdefault("seen", {})
+        self.state.setdefault("alerts", {})
+        self.state.setdefault("update_offset", 0)
+        self.outbox = Outbox(cfg)
+        self.baseline = not self.state["seen"] and not args.alert_existing
+        self.pending = {}
+        self.fails = 0
+        self.last_reason = ""
+        self.fail_alert = None
+        self.last_ok = None
+
+    @property
+    def alerts(self):
+        return self.state["alerts"]
+
+    # ---------- 创建 / 发送告警
+
+    def new_alert(self, kind, text, shot=None, needs_ack=True, silent=False):
+        aid = "%x" % int(time.time() * 1000)
+        while aid in self.alerts:
+            aid += "x"
+        a = {"id": aid, "kind": kind, "text": text, "shot": shot, "needs_ack": needs_ack,
+             "silent": silent, "created": time.time(), "sent": False, "msg_id": None,
+             "photo": False, "acked": False, "closed": False, "calls": 0, "last_call": 0}
+        self.alerts[aid] = a
+        log.warning("%s", text.replace("\n", " | "))
+        self.send_alert(a)
+        return a
+
+    def send_alert(self, a):
+        cfg = self.cfg
+        caption = a["text"]
+        if a["needs_ack"]:
+            caption += "\n\n%d 分钟内没人点「确认」会打电话催" % max(1, cfg["ack_timeout_seconds"] // 60)
+        kb = keyboard(a["id"], a["needs_ack"])
+        try:
+            clock = None
+            if a["shot"] and cfg["send_photo"] and os.path.exists(a["shot"]):
+                if cfg["send_full_screenshot"]:
+                    try:
+                        tg_api(cfg, "sendPhoto", {"chat_id": cfg["chat_id"], "disable_notification": True,
+                                                  "caption": "整个窗口（%s）" % hhmm(a["created"])},
+                               {"photo": to_jpeg(a["shot"])})
+                    except TgError as e:
+                        log.warning("整窗截图发送失败：%s", e)
+                try:
+                    clock = crop_clock(cfg, a["shot"])
+                except Exception as e:  # noqa: BLE001
+                    log.warning("时间截图失败：%s", e)
+            fields = {"chat_id": cfg["chat_id"], "reply_markup": kb, "disable_notification": a["silent"]}
+            if clock:
+                fields["caption"] = caption[:1000]
+                res = tg_api(cfg, "sendPhoto", fields, {"photo": clock})
+                a["photo"] = True
+            else:
+                fields["text"] = caption[:4000]
+                res = tg_api(cfg, "sendMessage", fields)
+            a["msg_id"] = res["message_id"]
+            a["sent"] = True
+            a["caption"] = caption
+            log.info("告警已推送 id=%s msg=%s", a["id"], a["msg_id"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("告警推送失败（下一轮重试）：%s", e)
+
+    def close_alert(self, a, note, keep_shot_button=True):
+        a["closed"] = True
+        if not a["sent"]:
+            return
+        text = (a.get("caption") or a["text"]) + "\n\n" + note
+        fields = {"chat_id": self.cfg["chat_id"], "message_id": a["msg_id"],
+                  "reply_markup": keyboard(a["id"], False) if keep_shot_button else {"inline_keyboard": []}}
+        try:
+            if a["photo"]:
+                fields["caption"] = text[:1000]
+                tg_api(self.cfg, "editMessageCaption", fields)
+            else:
+                fields["text"] = text[:4000]
+                tg_api(self.cfg, "editMessageText", fields)
+        except TgError as e:
+            log.warning("更新告警消息失败：%s", e)
+
+    # ---------- 催促 / 打电话
+
+    def escalate(self):
+        cfg = self.cfg
+        now = time.time()
+        for a in list(self.alerts.values()):
+            if a["closed"]:
+                if now - a["created"] > 86400:
+                    del self.alerts[a["id"]]
+                continue
+            if not a["sent"]:
+                self.send_alert(a)
+                continue
+            if not a["needs_ack"] or a["acked"]:
+                continue
+            age = now - a["created"]
+            if age > cfg["alert_expire_minutes"] * 60:
+                self.close_alert(a, "⌛ %d 分钟没人确认，停止催促" % cfg["alert_expire_minutes"])
+                continue
+            if age < cfg["ack_timeout_seconds"]:
+                continue
+            if a["calls"] >= cfg["call_max_times"]:
+                continue
+            if a["calls"] and now - a["last_call"] < cfg["call_repeat_seconds"]:
+                continue
+            a["calls"] += 1
+            a["last_call"] = now
+            who = " ".join(u if u.startswith("@") or u.startswith("+") else "@" + u for u in cfg["call_users"])
+            label = KIND_LABEL.get(a["kind"], "告警")
+            self.outbox.put("📞 %s 已经 %d 分钟没人确认（第 %d/%d 次催）%s"
+                            % (label, int(age // 60), a["calls"], cfg["call_max_times"],
+                               ("\n" + who + " 正在打电话") if who else ""),
+                            reply_to=a["msg_id"])
+            for u in cfg["call_users"]:
+                try:
+                    phone_call(cfg, u, cfg["call_text"])
+                except Exception as e:  # noqa: BLE001
+                    log.warning("打电话给 %s 失败：%s", u, e)
+
+    # ---------- 群里的按钮 / 命令
+
+    def poll_updates(self, wait):
+        try:
+            ups = tg_api(self.cfg, "getUpdates",
+                         {"offset": self.state["update_offset"], "timeout": int(wait),
+                          "allowed_updates": ["callback_query", "message"]},
+                         timeout=int(wait))
+        except Exception as e:  # noqa: BLE001
+            log.warning("收按钮消息失败：%s", e)
+            time.sleep(wait)
+            return
+        for u in ups:
+            self.state["update_offset"] = u["update_id"] + 1
+            try:
+                if "callback_query" in u:
+                    self.on_callback(u["callback_query"])
+                elif "message" in u:
+                    self.on_message(u["message"])
+            except Exception:  # noqa: BLE001
+                log.exception("处理群消息出错")
+
+    def right_chat(self, chat):
+        return str((chat or {}).get("id")) == str(self.cfg["chat_id"])
+
+    def on_callback(self, cq):
+        msg = cq.get("message") or {}
+        if not self.right_chat(msg.get("chat")):
+            self.answer(cq, "不是监控群")
+            return
+        action, _, aid = (cq.get("data") or "").partition(":")
+        frm = cq.get("from") or {}
+        who = frm.get("first_name") or frm.get("username") or "有人"
+        a = self.alerts.get(aid)
+        if action == "ack":
+            if not a:
+                self.answer(cq, "这条提醒已经过期了")
+            elif a["acked"]:
+                self.answer(cq, "%s 已经确认过了" % a.get("acked_by", ""))
+            else:
+                a["acked"], a["acked_by"], a["acked_at"] = True, who, time.time()
+                self.answer(cq, "已确认，不再催促")
+                self.close_alert(a, "✅ %s 已确认（%s）" % (who, hhmm()))
+                log.info("告警 %s 已被 %s 确认", aid, who)
+        elif action == "shot":
+            self.answer(cq, "正在截图……")
+            self.send_fresh_clock(msg.get("message_id"), who)
+        else:
+            self.answer(cq, "")
+
+    def on_message(self, m):
+        if not self.right_chat(m.get("chat")):
+            return
+        cmd = (m.get("text") or "").strip().split()[:1]
+        cmd = cmd[0].split("@")[0].lower() if cmd else ""
+        if cmd == "/shot":
+            self.send_fresh_clock(m.get("message_id"), (m.get("from") or {}).get("first_name", ""))
+        elif cmd == "/status":
+            open_ = [a for a in self.alerts.values() if not a["closed"] and a["needs_ack"] and not a["acked"]]
+            self.outbox.put("📋 状态：%s\n上次正常扫描：%s\n未确认告警：%d 条" % (
+                ("异常 - " + self.last_reason) if self.fails else "正常",
+                hhmm(self.last_ok) if self.last_ok else "还没有", len(open_)), reply_to=m.get("message_id"))
+
+    def answer(self, cq, text):
+        try:
+            tg_api(self.cfg, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": text})
+        except TgError as e:
+            log.warning("answerCallbackQuery 失败：%s", e)
+
+    def send_fresh_clock(self, reply_to, who=""):
+        try:
+            capture_now(self.cfg, FRESH_SHOT)
+            clock = crop_clock(self.cfg, FRESH_SHOT)
+            self.outbox.put("🕐 云桌面当前时间截图" + ("（%s 要的）" % who if who else ""),
+                            reply_to=reply_to, photo=clock)
+        except Exception as e:  # noqa: BLE001
+            self.outbox.put("📸 截图失败：%s" % e, reply_to=reply_to)
+
+    # ---------- 一次扫描
+
+    def scan(self):
+        cfg = self.cfg
+        try:
+            win = find_window(cfg)
+            if not win:
+                raise Unhealthy("找不到 Citrix 窗口（Citrix 掉线了、被关了，或者被最小化了？）")
+            capture(win, LAST_SHOT)
+            _, lines = ocr(LAST_SHOT, cfg)
+            if not lines:
+                raise Unhealthy("截图里识别不到文字（可能锁屏了、黑屏，或者 Citrix 断开了）")
+            events, found = analyze(lines, cfg)
+            if cfg["require_name_visible"] and not found:
+                raise Unhealthy("对话列表里看不到“DUD线上测试”（Telegram 关了、切到别的界面，或者列表被挡住了？）")
+        except Unhealthy as e:
+            self.on_failure(str(e))
+            return
+        except Exception as e:  # noqa: BLE001
+            log.exception("扫描出错")
+            self.on_failure("程序出错：%s" % e)
+            return
+
+        self.last_ok = time.time()
+        if self.fails:
+            log.info("恢复正常（之前连续失败 %d 次）", self.fails)
+        if self.fail_alert:
+            if not self.fail_alert["closed"]:
+                self.close_alert(self.fail_alert, "✅ 已自动恢复（%s）" % hhmm())
+            self.outbox.put("✅ 监控恢复正常")
+            self.fail_alert = None
+        self.fails = 0
+        self.handle_events(events)
+
+    def on_failure(self, reason):
+        self.fails += 1
+        self.last_reason = reason
+        log.warning("[%d] %s", self.fails, reason)
+        if self.fails >= self.cfg["alert_after_failures"] and not self.fail_alert:
+            self.fail_alert = self.new_alert(
+                "fail", "⚠️ 监控异常（连续 %d 次）\n%s\n\n抽查来了可能收不到提醒，尽快看一下 Mac / Citrix" % (self.fails, reason),
+                needs_ack=self.cfg["ack_failure_alerts"])
+
+    def handle_events(self, events):
+        cfg = self.cfg
+        now = time.time()
+        seen = self.state["seen"]
+        for k in [k for k, ts in seen.items() if now - ts > cfg["seen_expire_hours"] * 3600]:
+            del seen[k]
+
+        this_scan = set()
+        for e in events:
+            if not e["time"]:
+                continue
+            if e["own"] and not e["is_check"]:
+                key = "own|%s|%s" % (norm(e["name"]), e["time"])
+                if key not in seen:
+                    seen[key] = now
+                    log.info("自己发的消息，不提醒：%s %s %s", e["name"], e["time"], e["preview"])
+                continue
+            if e["is_check"]:
+                key = "check|" + e["time"]
+            elif cfg["alert_on_any_dud_message"]:
+                key = "msg|%s|%s" % (norm(e["name"]), e["time"])
+            else:
+                continue
+            if key in seen or key in this_scan:
+                continue
+            this_scan.add(key)
+            if self.baseline:
+                seen[key] = now
+                log.info("启动时已经存在，不提醒：%s %s", e["name"], e["time"])
+                continue
+            self.pending[key] = self.pending.get(key, 0) + 1
+            if self.pending[key] < cfg["confirm_scans"]:
+                continue
+            seen[key] = now
+            self.pending.pop(key, None)
+            shot = keep_alert_shot(LAST_SHOT, cfg["keep_alert_shots"])
+            preview = e["preview"][:200] or "（没认出来，可能是图片或很短的消息）"
+            if e["is_check"]:
+                self.new_alert("check", "🚨 DUD 抽查！\n对话：%s\n时间：%s\n预览：%s\n\n"
+                                        "远程连 Mac → 把时间截图发给他 + 回复 1" % (e["name"], e["time"], preview), shot)
+            else:
+                recent = [a for a in self.alerts.values() if a["kind"] == "check"
+                          and now - a["created"] < cfg["self_reply_window_minutes"] * 60]
+                if recent:
+                    self.new_alert("msg", "📩 DUD 对话有新消息（离上次抽查不久，可能是自己刚回的）\n对话：%s\n时间：%s\n预览：%s"
+                                   % (e["name"], e["time"], preview), shot, needs_ack=False, silent=True)
+                else:
+                    self.new_alert("msg", "📩 DUD 对话有新消息（没认出是不是抽查，看一眼截图）\n对话：%s\n时间：%s\n预览：%s"
+                                   % (e["name"], e["time"], preview), shot)
+        for k in list(self.pending):
+            if k not in this_scan:
+                del self.pending[k]
+        self.baseline = False
+
+    def heartbeat(self):
+        hours = self.cfg["heartbeat_hours"] or []
+        now = datetime.datetime.now()
+        key = now.strftime("%Y-%m-%d-%H")
+        if now.hour in hours and self.state.get("heartbeat") != key:
+            self.state["heartbeat"] = key
+            self.outbox.put("💓 监控运行中，" + (("当前异常：" + self.last_reason) if self.fails else "一切正常"))
+
+    # ---------- 主循环
+
+    def run(self):
+        cfg = self.cfg
+        log.info("开始监控，每 %ss 一次，窗口=%s，电话=%s", cfg["interval_seconds"], cfg["window_owners"],
+                 cfg["call_users"] or "未配置")
+        self.outbox.put("🟢 DUD 抽查监控已启动（%s）\n群里发 /shot 截云桌面时间，/status 看状态" % socket.gethostname())
+        if self.args.test_alert:
+            shot = None
+            try:
+                shot = keep_alert_shot(capture_now(cfg, LAST_SHOT), cfg["keep_alert_shots"])
+            except Exception as e:  # noqa: BLE001
+                log.warning("测试告警截图失败：%s", e)
+            self.new_alert("test", "🧪 测试告警（不是真的抽查）\n点「确认」试试；不点的话 %d 秒后会催 + 打电话"
+                           % cfg["ack_timeout_seconds"], shot)
+        next_scan = 0.0
+        while True:
+            if time.time() >= next_scan:
+                next_scan = time.time() + cfg["interval_seconds"]
+                self.scan()
+                self.escalate()
+                self.outbox.flush()
+                self.heartbeat()
+                try:
+                    save_state(self.state)
+                except OSError as e:
+                    log.warning("保存 state.json 失败：%s", e)
+            # 等下一次扫描的这段时间，用来长轮询群里的按钮/命令
+            self.poll_updates(max(1, next_scan - time.time()))
+
+
+# ================================================================ 状态
 
 def load_state():
     try:
@@ -307,16 +740,18 @@ def keep_alert_shot(src, keep):
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     dst = os.path.join(SHOTS_DIR, "alert-%s.png" % stamp)
     shutil.copyfile(src, dst)
-    olds = sorted(f for f in os.listdir(SHOTS_DIR) if f.startswith("alert-") and f.endswith(".png"))
-    for f in olds[:-keep] if keep > 0 else []:
-        try:
-            os.remove(os.path.join(SHOTS_DIR, f))
-        except OSError:
-            pass
+    olds = sorted(f for f in os.listdir(SHOTS_DIR)
+                  if f.startswith("alert-") and f.endswith(".png") and not f.endswith("-clock.png"))
+    for f in (olds[:-keep] if keep > 0 else []):
+        for p in (f, f[:-4] + "-clock.png", f[:-4] + ".jpg"):
+            try:
+                os.remove(os.path.join(SHOTS_DIR, p))
+            except OSError:
+                pass
     return dst
 
 
-# ---------------------------------------------------------------- 命令
+# ================================================================ 命令
 
 def cmd_windows(cfg, args):
     ensure_helper()
@@ -353,17 +788,35 @@ def cmd_debug(cfg, args):
     events, found = analyze(lines, cfg)
     print("\n—— 找到 %d 个 DUD 对话 ——" % len(events))
     for e in events:
-        print("名字=%s | 时间=%s | 抽查=%s\n  预览=%s" % (e["name"], e["time"], "是" if e["is_check"] else "否", e["preview"]))
+        print("名字=%s | 时间=%s | 自己发的=%s | 抽查=%s\n  预览=%s" % (
+            e["name"], e["time"], "是" if e["own"] else "否", "是" if e["is_check"] else "否", e["preview"]))
     if not found:
         print("没认出 DUD 对话：看上面的文字里有没有 “DUD线上测试”，没有的话把输出发给我。")
+    clock = crop_clock(cfg, DEBUG_SHOT)
+    print("\n时间截图：%s（打开看看是不是右下角的时间和日期，不对就调 clock_region）" % clock)
 
 
 def cmd_test_push(cfg, args):
-    photo = None
-    if cfg["send_photo"] and os.path.exists(DEBUG_SHOT):
-        photo = to_jpeg(DEBUG_SHOT)
-    tg_send(cfg, "✅ zf-check 测试推送（%s）\n能看到这条说明 Bot 和群都配好了。" % socket.gethostname(), photo)
-    print("发送成功" + ("（附带了 debug 截图）" if photo else ""))
+    ensure_helper()
+    clock = os.path.splitext(DEBUG_SHOT)[0] + "-clock.png"
+    fields = {"chat_id": cfg["chat_id"], "reply_markup": keyboard("test", True)}
+    text = "✅ zf-check 测试推送（%s）\n能看到这条说明 Bot 和群都配好了。按钮在这里点不会有反应（run 起来才会）。" % socket.gethostname()
+    if os.path.exists(clock):
+        fields["caption"] = text
+        tg_api(cfg, "sendPhoto", fields, {"photo": clock})
+    else:
+        fields["text"] = text
+        tg_api(cfg, "sendMessage", fields)
+    print("发送成功" + ("（附带了 debug 的时间截图）" if os.path.exists(clock) else "（先跑 debug 就会带上时间截图）"))
+
+
+def cmd_test_call(cfg, args):
+    if not cfg["call_users"]:
+        sys.exit("config.json 的 call_users 是空的，例如填 [\"@your_username\"]")
+    for u in cfg["call_users"]:
+        print("打给 %s ……" % u)
+        phone_call(cfg, u, "这是测试电话。" + cfg["call_text"])
+    print("如果没接到：确认这个账号给 @CallMeBot_txtbot 发过 /start；免费服务有时会排队几十秒。")
 
 
 def cmd_run(cfg, args):
@@ -371,105 +824,7 @@ def cmd_run(cfg, args):
     if not cfg["bot_token"] or not cfg["chat_id"]:
         sys.exit("先在 config.json 里填好 bot_token 和 chat_id")
     os.makedirs(SHOTS_DIR, exist_ok=True)
-
-    state = load_state()
-    seen = state.get("seen", {})
-    baseline = not seen and not args.alert_existing
-    outbox = Outbox(cfg)
-    fails, fail_alerted, last_reason = 0, False, ""
-    pending = {}  # key -> 连续看到的次数（confirm_scans 用）
-    expire = cfg["seen_expire_hours"] * 3600
-
-    log.info("开始监控，每 %ss 一次，窗口=%s", cfg["interval_seconds"], cfg["window_owners"])
-    outbox.put("🟢 DUD 抽查监控已启动（%s）" % socket.gethostname())
-
-    while True:
-        started = time.time()
-        try:
-            win = find_window(cfg)
-            if not win:
-                raise Unhealthy("找不到 Citrix 窗口（Citrix 掉线了、被关了，或者被最小化了？）")
-            capture(win, LAST_SHOT)
-            _, lines = ocr(LAST_SHOT, cfg)
-            if not lines:
-                raise Unhealthy("截图里识别不到文字（可能锁屏了、黑屏，或者 Citrix 断开了）")
-            events, found = analyze(lines, cfg)
-            if cfg["require_name_visible"] and not found:
-                raise Unhealthy("对话列表里看不到“DUD线上测试”（Telegram 关了、切到别的界面，或者列表被挡住了？）")
-
-            if fail_alerted:
-                outbox.put("✅ 监控恢复正常")
-            fails, fail_alerted = 0, False
-
-            now = time.time()
-            for k in [k for k, ts in seen.items() if now - ts > expire]:
-                del seen[k]
-
-            this_scan = set()
-            for e in events:
-                if not e["time"]:
-                    continue
-                if e["is_check"]:
-                    key = "check|" + e["time"]
-                elif cfg["alert_on_any_dud_message"]:
-                    key = "msg|%s|%s" % (norm(e["name"]), e["time"])
-                else:
-                    continue
-                if key in seen or key in this_scan:
-                    continue
-                this_scan.add(key)
-                if baseline:
-                    seen[key] = now
-                    log.info("启动时已经存在，不提醒：%s %s", e["name"], e["time"])
-                    continue
-                pending[key] = pending.get(key, 0) + 1
-                if pending[key] < cfg["confirm_scans"]:
-                    continue
-                seen[key] = now
-                pending.pop(key, None)
-                if e["is_check"]:
-                    text = ("🚨 DUD 抽查！\n对话：%s\n时间：%s\n预览：%s\n\n"
-                            "尽快远程连 Mac：截云桌面右下角时间 + 回复 1") % (e["name"], e["time"], e["preview"][:200])
-                else:
-                    text = ("📩 DUD 对话有新消息（不确定是不是抽查，看一眼截图）\n对话：%s\n时间：%s\n预览：%s\n"
-                            "如果是自己刚回的 1，可以忽略") % (e["name"], e["time"], e["preview"][:200] or "（没认出来，可能是图片或很短的消息）")
-                log.warning(text.replace("\n", " | "))
-                shot = keep_alert_shot(LAST_SHOT, cfg["keep_alert_shots"])
-                outbox.put(text, to_jpeg(shot) if cfg["send_photo"] else None)
-            for k in list(pending):
-                if k not in this_scan:
-                    del pending[k]
-            baseline = False
-
-        except Unhealthy as e:
-            fails += 1
-            last_reason = str(e)
-            log.warning("[%d] %s", fails, last_reason)
-        except Exception as e:  # noqa: BLE001
-            fails += 1
-            last_reason = "程序出错：%s" % e
-            log.exception("扫描出错")
-
-        if fails >= cfg["alert_after_failures"] and not fail_alerted:
-            outbox.put("⚠️ 监控异常（连续 %d 次）：%s" % (fails, last_reason))
-            fail_alerted = True
-
-        outbox.flush()
-
-        hb_hours = cfg["heartbeat_hours"] or []
-        nowdt = datetime.datetime.now()
-        hb_key = nowdt.strftime("%Y-%m-%d-%H")
-        if nowdt.hour in hb_hours and state.get("heartbeat") != hb_key:
-            outbox.put("💓 监控运行中" + ("（当前异常：%s）" % last_reason if fail_alerted else "，一切正常"))
-            state["heartbeat"] = hb_key
-
-        state["seen"] = seen
-        try:
-            save_state(state)
-        except OSError as e:
-            log.warning("保存 state.json 失败：%s", e)
-
-        time.sleep(max(1.0, cfg["interval_seconds"] - (time.time() - started)))
+    Monitor(cfg, args).run()
 
 
 def main():
@@ -478,9 +833,11 @@ def main():
     sub.add_parser("windows", help="列出窗口")
     sub.add_parser("debug", help="截一次图并打印 OCR 结果")
     sub.add_parser("test-push", help="发一条测试推送")
+    sub.add_parser("test-call", help="打一次测试电话")
     r = sub.add_parser("run", help="常驻监控")
     r.add_argument("--alert-existing", action="store_true",
                    help="第一次启动时，列表里已经有的抽查也推送（默认只记下来不推）")
+    r.add_argument("--test-alert", action="store_true", help="启动时发一条测试告警，用来试确认按钮和打电话")
     args = p.parse_args()
     if not args.cmd:
         p.print_help()
@@ -489,7 +846,8 @@ def main():
         sys.exit("这个脚本只能在 macOS 上运行")
     setup_logging(args.cmd == "run")
     cfg = load_config()
-    {"windows": cmd_windows, "debug": cmd_debug, "test-push": cmd_test_push, "run": cmd_run}[args.cmd](cfg, args)
+    {"windows": cmd_windows, "debug": cmd_debug, "test-push": cmd_test_push,
+     "test-call": cmd_test_call, "run": cmd_run}[args.cmd](cfg, args)
 
 
 if __name__ == "__main__":
