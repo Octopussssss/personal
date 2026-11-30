@@ -67,6 +67,7 @@ DEFAULTS = {
     # 确认 / 催促 / 电话
     "ack_timeout_seconds": 180,
     "call_users": [],
+    "mention_users": [],
     "call_lang": "cmn-CN-Standard-A",
     "call_text": "值班抽查提醒，请尽快回复",
     "call_repeat_seconds": 120,
@@ -362,6 +363,12 @@ def phone_call(cfg, user, text, flood_retries=2):
     return False
 
 
+def mention_text(cfg):
+    """群里要 @ 的人：mention_users，没配就用 call_users 里的 @用户名（手机号没法 @）。"""
+    users = cfg.get("mention_users") or [u for u in cfg["call_users"] if not u.strip().startswith("+")]
+    return " ".join(u if u.startswith("@") else "@" + u for u in users)
+
+
 class Outbox:
     """普通通知（启动、恢复、心跳……）：失败就排队，下一轮再发。"""
 
@@ -443,6 +450,8 @@ class Monitor:
     def send_alert(self, a):
         cfg = self.cfg
         caption = a["text"]
+        if not a["silent"] and mention_text(cfg):
+            caption += "\n" + mention_text(cfg)
         if a["needs_ack"]:
             caption += "\n\n%d 分钟内没人点「确认」会打电话催" % max(1, cfg["ack_timeout_seconds"] // 60)
         kb = keyboard(a["id"], a["needs_ack"])
@@ -519,11 +528,11 @@ class Monitor:
                 continue
             a["calls"] += 1
             a["last_call"] = now
-            who = " ".join(u if u.startswith("@") or u.startswith("+") else "@" + u for u in cfg["call_users"])
+            who = mention_text(cfg)
             label = KIND_LABEL.get(a["kind"], "告警")
             self.outbox.put("📞 %s 已经 %d 分钟没人确认（第 %d/%d 次催）%s"
                             % (label, int(age // 60), a["calls"], cfg["call_max_times"],
-                               ("\n" + who + " 正在打电话") if who else ""),
+                               ("\n" + who) if who else "") + ("\n📞 正在打电话" if cfg["call_users"] else ""),
                             reply_to=a["msg_id"])
             for u in cfg["call_users"]:
                 try:

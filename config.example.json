@@ -26,6 +26,8 @@
   "ack_timeout_seconds": 180,
   "_call_users": "要打电话的 Telegram 用户名（或带国际区号的手机号），每个人都要先给 @CallMeBot_txtbot 发一次 /start",
   "call_users": [],
+  "_mention_users": "群里 @ 谁（告警一发出就 @，没确认时催也 @）。留空 = 用 call_users 里的 @用户名。被 @ 的人要在群里。",
+  "mention_users": [],
   "call_lang": "cmn-CN-Standard-A",
   "call_text": "值班抽查提醒，请尽快回复",
   "call_repeat_seconds": 120,
