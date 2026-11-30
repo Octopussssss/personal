@@ -333,16 +333,21 @@ def tg_api(cfg, method, fields=None, files=None, timeout=30):
 
 def phone_call(cfg, user, text):
     """通过 CallMeBot 打 Telegram 语音电话（对方要先给 @CallMeBot_txtbot 发过 /start）。"""
-    q = urllib.parse.urlencode({"user": user, "text": text[:250], "lang": cfg["call_lang"],
-                                "rpt": 2, "cc": "missed"})
+    # CallMeBot 不认 %2B / %40，+ 和 @ 要原样放在 URL 里
+    q = urllib.parse.urlencode({"user": user.strip(), "text": text[:250], "lang": cfg["call_lang"],
+                                "rpt": 2, "cc": "missed"}, safe="@+", quote_via=urllib.parse.quote)
     cmd = ["curl", "-sS", "--max-time", "60", "https://api.callmebot.com/start.php?" + q]
     if cfg.get("proxy"):
         cmd[1:1] = ["-x", cfg["proxy"]]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=70)
-    body = re.sub(r"<[^>]+>", " ", r.stdout)
+    body = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", r.stdout)
+    body = re.sub(r"<[^>]+>", " ", body)
     body = re.sub(r"\s+", " ", body).strip()
-    log.info("打电话给 %s：%s", user, (body or r.stderr.strip())[:200])
-    return r.returncode == 0
+    m = re.search(r"(ERROR.*|Call to .*|.*[Qq]ueue.*)", body)
+    msg = (m.group(1) if m else body or r.stderr.strip())[:200]
+    ok = r.returncode == 0 and "ERROR" not in body
+    (log.info if ok else log.warning)("打电话给 %s：%s", user, msg)
+    return ok
 
 
 class Outbox:
@@ -824,7 +829,7 @@ def cmd_test_call(cfg, args):
         sys.exit("config.json 的 call_users 是空的，例如填 [\"@your_username\"]")
     for u in cfg["call_users"]:
         print("打给 %s ……" % u)
-        phone_call(cfg, u, "这是测试电话。" + cfg["call_text"])
+        print("  结果：%s" % ("CallMeBot 已接受" if phone_call(cfg, u, "这是测试电话。" + cfg["call_text"]) else "失败，看上面的报错"))
     print("如果没接到：确认这个账号给 @CallMeBot_txtbot 发过 /start；免费服务有时会排队几十秒。")
 
 
