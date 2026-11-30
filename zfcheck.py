@@ -626,7 +626,12 @@ class Monitor:
             self.send_fresh_clock(msg.get("message_id"), who)
         elif action == "cmd":
             self.answer(cq, "")
-            self.run_command(arg, who, msg.get("message_id"))
+            if arg == "menu":
+                self.edit_view(msg.get("message_id"), self.status_text() + "\n\n" + HELP_TEXT, MENU)
+            elif arg == "status":
+                self.edit_view(msg.get("message_id"), self.status_text(), MENU)
+            else:
+                self.run_command(arg, who, msg.get("message_id"))
         elif action == "set":
             self.on_settings(cq, arg, frm, msg.get("message_id"))
         else:
@@ -700,6 +705,18 @@ class Monitor:
                 self.forget(nm.get("user"))
             else:
                 self.remember(nm.get("user"))
+
+    def member_count(self):
+        """群里总人数（不含 Bot 自己），缓存 5 分钟。"""
+        now = time.time()
+        if now - self.state.get("member_count_at", 0) > 300:
+            try:
+                self.state["member_count"] = tg_api(self.cfg, "getChatMemberCount", {"chat_id": self.cfg["chat_id"]})
+                self.state["member_count_at"] = now
+            except Exception as e:  # noqa: BLE001
+                log.warning("读取群人数失败：%s", e)
+        n = self.state.get("member_count")
+        return n - 1 if n else None
 
     def load_admins(self):
         try:
@@ -806,10 +823,14 @@ class Monitor:
         for m in others[:30]:
             text = m["name"] + (" @" + m["username"] if m.get("username") else "")
             rows.append([{"text": "⬜ " + text[:30], "callback_data": "set:t:i%d" % m["id"]}])
-        if not self.members:
-            lines.append("\nBot 还不认识群里的人：点「📣 让大家报到」，或者把 Bot 设成管理员")
+        total = self.member_count()
+        known = len(self.members)
+        if total:
+            lines.append("\nBot 已认识 %d / 群里共 %d 人%s" % (
+                known, total, "" if known >= total else "（缺的人点「📣 让大家报到」，或者在群里说句话）"))
         else:
-            lines.append("\n列表里只有 Bot 见过的人（说过话、点过按钮、管理员）。少了人就点「📣 让大家报到」")
+            lines.append("\nBot 已认识 %d 人" % known)
+        lines.append("提示：把 Bot 设成群管理员，群里谁说话它就自动认识谁")
         lines.append("打电话需要本人先给真正的 @CallMeBot_txtbot 发 /start")
         rows.append([{"text": "📣 让大家报到", "callback_data": "set:roll"},
                      {"text": "🔄 刷新", "callback_data": "set:refresh"}])
@@ -821,6 +842,15 @@ class Monitor:
     def send_settings(self, note=""):
         text, kb = self.settings_view(note)
         self.outbox.put(text, markup=kb)
+
+    def edit_view(self, message_id, text, kb):
+        try:
+            tg_api(self.cfg, "editMessageText", {"chat_id": self.cfg["chat_id"], "message_id": message_id,
+                                                 "text": text[:4000], "reply_markup": kb})
+        except TgError as e:
+            if "not modified" not in str(e):
+                log.warning("更新消息失败：%s", e)
+                self.outbox.put(text, markup=kb)
 
     def edit_settings(self, message_id, note=""):
         text, kb = self.settings_view(note)
@@ -842,36 +872,57 @@ class Monitor:
         except TgError as e:
             log.warning("发送添加提示失败：%s", e)
 
+    ROLL_KB = {"inline_keyboard": [[{"text": "🙋 我在", "callback_data": "set:here"},
+                                    {"text": "✅ 我来值班", "callback_data": "set:me"}]]}
+
+    def roll_text(self):
+        names = [m["name"] + (" @" + m["username"] if m.get("username") else "")
+                 for m in sorted(self.members.values(), key=lambda m: m.get("seen", 0))]
+        total = self.member_count()
+        return ("📣 报到：请每个人点一下「🙋 我在」，Bot 就认识你了；要值班的直接点「✅ 我来值班」\n\n"
+                "已认识（%d%s）：%s\n值班：%s" % (len(names), "/%d" % total if total else "",
+                                              "、".join(names) or "还没有", self.mentions() or "没人"))
+
     def roll_call(self):
-        self.outbox.put("📣 值班人员报到：请点下面的按钮，Bot 就能认识你，之后可以在「⚙️ 值班人员」里直接勾选",
-                        markup={"inline_keyboard": [[{"text": "🙋 我在", "callback_data": "set:here"},
-                                                     {"text": "✅ 我来值班", "callback_data": "set:me"}]]})
+        self.outbox.put(self.roll_text(), markup=self.ROLL_KB)
 
     def on_settings(self, cq, arg, frm, message_id):
         sub, _, key = arg.partition(":")
         note, edit = "", True
         if sub == "view":
             self.answer(cq, "")
-            self.send_settings()
+            self.load_admins()
+            self.edit_settings(message_id)
             return
         if sub == "add":
             self.answer(cq, "")
             self.ask_add()
             return
         if sub == "roll":
-            self.answer(cq, "")
+            self.answer(cq, "已在群里发了报到按钮")
             self.roll_call()
+            self.edit_settings(message_id, "已发报到按钮，大家点完后点「🔄 刷新」")
             return
         if sub == "here":
-            self.answer(cq, "Bot 已经认识你了，可以在「值班人员」里勾选你")
+            self.answer(cq, "Bot 已经认识你了")
             self.save()
+            self.edit_view(message_id, self.roll_text(), self.ROLL_KB)
             return
         if sub == "me":
-            key, edit = "i%d" % frm["id"], False
+            key = "i%d" % frm["id"]
             if self.find_duty(key):
                 self.answer(cq, "你已经在值班名单里了")
-                return
-            sub = "t"
+            else:
+                m = self.members.get(str(frm["id"])) or {}
+                d = {"id": frm["id"], "name": m.get("name", frm.get("first_name", "")), "call": True}
+                if frm.get("username"):
+                    d["user"] = "@" + frm["username"]
+                self.duty.append(d)
+                self.save()
+                self.answer(cq, "已把你加入值班")
+                log.info("值班人员设置：%s 自己加入值班", d["name"])
+            self.edit_view(message_id, self.roll_text(), self.ROLL_KB)
+            return
         if sub == "t":
             d = self.find_duty(key)
             if d:
