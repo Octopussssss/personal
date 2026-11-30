@@ -331,24 +331,35 @@ def tg_api(cfg, method, fields=None, files=None, timeout=30):
     return resp["result"]
 
 
-def phone_call(cfg, user, text):
-    """通过 CallMeBot 打 Telegram 语音电话（对方要先给 @CallMeBot_txtbot 发过 /start）。"""
+def phone_call(cfg, user, text, flood_retries=2):
+    """
+    通过 CallMeBot 打 Telegram 语音电话（对方要先给真正的 @CallMeBot_txtbot 发过 /start）。
+    免费线路忙（FLOOD）时隔 20 秒重拨，最多 flood_retries 次。
+    """
     # CallMeBot 不认 %2B / %40，+ 和 @ 要原样放在 URL 里
     q = urllib.parse.urlencode({"user": user.strip(), "text": text[:250], "lang": cfg["call_lang"],
                                 "rpt": 2, "cc": "missed"}, safe="@+", quote_via=urllib.parse.quote)
-    cmd = ["curl", "-sS", "--max-time", "60", "https://api.callmebot.com/start.php?" + q]
+    cmd = ["curl", "-sS", "--max-time", "90", "https://api.callmebot.com/start.php?" + q]
     if cfg.get("proxy"):
         cmd[1:1] = ["-x", cfg["proxy"]]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=70)
-    body = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", r.stdout)
-    body = re.sub(r"<[^>]+>", " ", body)
-    body = re.sub(r"\s+", " ", body).strip()
-    m = re.search(r"((?:ERROR|Checking Authorization|Call to).*|.*[Qq]ueue.*)", body)
-    msg = (m.group(1) if m else body or r.stderr.strip())[:300]
-    bad = re.search(r"ERROR|not authorized|not found|UserID:\s*-1", body, re.I)
-    ok = r.returncode == 0 and not bad
-    (log.info if ok else log.warning)("打电话给 %s：%s", user, msg)
-    return ok
+    for attempt in range(flood_retries + 1):
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=100)
+        body = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", r.stdout)
+        body = re.sub(r"<[^>]+>", " ", body)
+        body = re.sub(r"\s+", " ", body).strip()
+        err = re.search(r"(Error:.*|ERROR.*|Warning!.*)", body)
+        bad = re.search(r"ERROR|Error:|not authorized|not found|UserID:\s*-1", body, re.I)
+        if r.returncode == 0 and not bad:
+            log.info("打电话给 %s：已拨出", user)
+            return True
+        msg = (err.group(1) if err else (body or r.stderr.strip()))[:300]
+        log.warning("打电话给 %s 失败：%s", user, msg)
+        if "FLOOD" in body.upper() and attempt < flood_retries:
+            log.info("CallMeBot 免费线路忙，20 秒后重拨（%d/%d）", attempt + 1, flood_retries)
+            time.sleep(20)
+            continue
+        return False
+    return False
 
 
 class Outbox:
