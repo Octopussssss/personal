@@ -45,6 +45,7 @@ LAST_SHOT = os.path.join(SHOTS_DIR, "last.png")
 FRESH_SHOT = os.path.join(SHOTS_DIR, "fresh.png")
 DEBUG_SHOT = os.path.join(SHOTS_DIR, "debug.png")
 LOG_PATH = os.path.join(BASE, "zfcheck.log")
+CHAT_ID_OVERRIDE = os.path.join(BASE, "chat_id.migrated")  # 群升级成超级群后的新 chat_id
 
 DEFAULTS = {
     # Telegram
@@ -128,6 +129,13 @@ def load_config():
                      "常见原因：字符串没加英文双引号、用了中文/弯引号、行末少了或多了逗号。"
                      % (ln, getattr(e, "colno", "?"), bad, " " * max(0, getattr(e, "colno", 1) - 1)))
         cfg.update({k: v for k, v in user.items() if not k.startswith("_")})
+    try:
+        with open(CHAT_ID_OVERRIDE, encoding="utf-8") as f:
+            old, new = f.read().split()
+        if str(cfg["chat_id"]) == old:
+            cfg["chat_id"] = new
+    except (OSError, ValueError):
+        pass
     return cfg
 
 
@@ -329,6 +337,20 @@ def tg_api(cfg, method, fields=None, files=None, timeout=30):
     except ValueError:
         raise TgError("Telegram %s 请求失败：%s" % (method, (r.stderr.strip() or r.stdout.strip())[:300]))
     if not resp.get("ok"):
+        new_id = (resp.get("parameters") or {}).get("migrate_to_chat_id")
+        if new_id and fields and str(fields.get("chat_id")) == str(cfg["chat_id"]):
+            # 群升级成超级群，chat_id 变了：记下新 ID，用新 ID 重发一次
+            old_id = str(cfg["chat_id"])
+            cfg["chat_id"] = str(new_id)
+            try:
+                with open(CHAT_ID_OVERRIDE, "w", encoding="utf-8") as f:
+                    f.write("%s %s\n" % (old_id, new_id))
+            except OSError:
+                pass
+            log.warning("群已升级为超级群，chat_id %s → %s（已自动切换并记住，也可以把 config.json 里的 chat_id 改成新的）",
+                        old_id, new_id)
+            fields = dict(fields, chat_id=str(new_id))
+            return tg_api(cfg, method, fields, files, timeout)
         raise TgError("Telegram %s 失败：%s" % (method, resp.get("description", "")[:300]))
     return resp["result"]
 
