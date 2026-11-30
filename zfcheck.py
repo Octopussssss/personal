@@ -376,8 +376,9 @@ class Outbox:
         self.cfg = cfg
         self.queue = []
 
-    def put(self, text, reply_to=None, photo=None):
-        self.queue.append({"text": "%s\n[Mac %s]" % (text, hhmm()), "reply_to": reply_to, "photo": photo})
+    def put(self, text, reply_to=None, photo=None, markup=None):
+        self.queue.append({"text": "%s\n[Mac %s]" % (text, hhmm()), "reply_to": reply_to, "photo": photo,
+                           "markup": markup})
         self.queue = self.queue[-20:]
         self.flush()
 
@@ -386,7 +387,7 @@ class Outbox:
             item = self.queue[0]
             try:
                 fields = {"chat_id": self.cfg["chat_id"], "reply_to_message_id": item["reply_to"],
-                          "allow_sending_without_reply": True}
+                          "allow_sending_without_reply": True, "reply_markup": item.get("markup")}
                 if item["photo"] and os.path.exists(item["photo"]):
                     fields["caption"] = item["text"][:1000]
                     tg_api(self.cfg, "sendPhoto", fields, {"photo": item["photo"]})
@@ -401,6 +402,23 @@ class Outbox:
 
 
 # ================================================================ 告警（带确认按钮）
+
+MENU = {"inline_keyboard": [
+    [{"text": "🟢 开始值班", "callback_data": "cmd:on"}, {"text": "🔴 结束值班", "callback_data": "cmd:off"}],
+    [{"text": "📸 截云桌面时间", "callback_data": "cmd:shot"}, {"text": "📋 状态", "callback_data": "cmd:status"}],
+    [{"text": "🧪 测试告警", "callback_data": "cmd:test"}],
+]}
+
+BOT_COMMANDS = [
+    {"command": "on", "description": "开始值班（开始监控）"},
+    {"command": "off", "description": "结束值班（停止监控和报警）"},
+    {"command": "shot", "description": "截一张云桌面右下角时间"},
+    {"command": "status", "description": "查看状态"},
+    {"command": "menu", "description": "显示按钮菜单"},
+    {"command": "test", "description": "发一条测试告警"},
+]
+
+HELP_TEXT = "命令：/on 开始值班  /off 结束值班  /shot 截时间  /status 状态  /test 测试告警"
 
 KIND_LABEL = {"check": "🚨 DUD 抽查", "msg": "📩 DUD 新消息", "fail": "⚠️ 监控异常", "test": "🧪 测试告警"}
 
@@ -428,6 +446,8 @@ class Monitor:
         self.last_reason = ""
         self.fail_alert = None
         self.last_ok = None
+        self.caffeinate = None
+        self.next_scan = 0.0
 
     @property
     def alerts(self):
@@ -570,11 +590,11 @@ class Monitor:
         if not self.right_chat(msg.get("chat")):
             self.answer(cq, "不是监控群")
             return
-        action, _, aid = (cq.get("data") or "").partition(":")
+        action, _, arg = (cq.get("data") or "").partition(":")
         frm = cq.get("from") or {}
         who = frm.get("first_name") or frm.get("username") or "有人"
-        a = self.alerts.get(aid)
         if action == "ack":
+            a = self.alerts.get(arg)
             if not a:
                 self.answer(cq, "这条提醒已经过期了")
             elif a["acked"]:
@@ -583,10 +603,13 @@ class Monitor:
                 a["acked"], a["acked_by"], a["acked_at"] = True, who, time.time()
                 self.answer(cq, "已确认，不再催促")
                 self.close_alert(a, "✅ %s 已确认（%s）" % (who, hhmm()))
-                log.info("告警 %s 已被 %s 确认", aid, who)
+                log.info("告警 %s 已被 %s 确认", arg, who)
         elif action == "shot":
             self.answer(cq, "正在截图……")
             self.send_fresh_clock(msg.get("message_id"), who)
+        elif action == "cmd":
+            self.answer(cq, "")
+            self.run_command(arg, who, msg.get("message_id"))
         else:
             self.answer(cq, "")
 
@@ -595,13 +618,83 @@ class Monitor:
             return
         cmd = (m.get("text") or "").strip().split()[:1]
         cmd = cmd[0].split("@")[0].lower() if cmd else ""
-        if cmd == "/shot":
-            self.send_fresh_clock(m.get("message_id"), (m.get("from") or {}).get("first_name", ""))
-        elif cmd == "/status":
-            open_ = [a for a in self.alerts.values() if not a["closed"] and a["needs_ack"] and not a["acked"]]
-            self.outbox.put("📋 状态：%s\n上次正常扫描：%s\n未确认告警：%d 条" % (
-                ("异常 - " + self.last_reason) if self.fails else "正常",
-                hhmm(self.last_ok) if self.last_ok else "还没有", len(open_)), reply_to=m.get("message_id"))
+        if cmd.startswith("/"):
+            self.run_command(cmd[1:], (m.get("from") or {}).get("first_name", ""), m.get("message_id"))
+
+    def run_command(self, cmd, who, reply_to):
+        if cmd in ("on", "start_duty"):
+            self.set_enabled(True, who)
+        elif cmd in ("off", "stop_duty"):
+            self.set_enabled(False, who)
+        elif cmd == "shot":
+            self.send_fresh_clock(reply_to, who)
+        elif cmd == "status":
+            self.outbox.put(self.status_text(), reply_to=reply_to, markup=MENU)
+        elif cmd == "test":
+            self.test_alert()
+        elif cmd in ("menu", "start", "help"):
+            self.outbox.put(self.status_text() + "\n\n" + HELP_TEXT, markup=MENU)
+
+    def status_text(self):
+        open_ = [a for a in self.alerts.values() if not a["closed"] and a["needs_ack"] and not a["acked"]]
+        if not self.enabled:
+            head = "🔴 未值班（不监控、不报警）"
+        elif self.fails:
+            head = "🟠 值班中，但监控异常：" + self.last_reason
+        else:
+            head = "🟢 值班中，监控正常"
+        return "📋 %s\n值班开始：%s\n上次正常扫描：%s\n未确认告警：%d 条" % (
+            head, hhmm(self.state.get("enabled_at")) if self.enabled else "-",
+            hhmm(self.last_ok) if self.last_ok else "-", len(open_))
+
+    @property
+    def enabled(self):
+        return bool(self.state.get("enabled"))
+
+    def set_enabled(self, on, who=""):
+        if on == self.enabled:
+            self.outbox.put("已经是%s状态了" % ("值班" if on else "未值班"), markup=MENU)
+            return
+        self.state["enabled"] = on
+        self.state["enabled_at"] = time.time()
+        self.fails, self.last_reason, self.pending = 0, "", {}
+        if on:
+            self.baseline = True      # 开始值班时列表里已有的消息不提醒
+            self.next_scan = 0.0
+            self.keep_display_on(True)
+            self.outbox.put("🟢 开始值班%s\n每 %ss 检查一次；有抽查会推送并 @，%d 分钟不确认会打电话"
+                            % ("（%s）" % who if who else "", self.cfg["interval_seconds"],
+                               max(1, self.cfg["ack_timeout_seconds"] // 60)), markup=MENU)
+        else:
+            self.keep_display_on(False)
+            for a in self.alerts.values():
+                if not a["closed"]:
+                    self.close_alert(a, "🔴 已结束值班，停止催促")
+            if self.fail_alert:
+                self.fail_alert = None
+            self.outbox.put("🔴 结束值班%s，停止监控和报警" % ("（%s）" % who if who else ""), markup=MENU)
+        log.info("值班状态 → %s（%s）", "开" if on else "关", who)
+        self.save()
+
+    def keep_display_on(self, on):
+        """值班时额外用 caffeinate -d 保持屏幕常亮（截图要用）；不值班时放开。"""
+        if on and not self.caffeinate:
+            try:
+                self.caffeinate = subprocess.Popen(["caffeinate", "-d", "-w", str(os.getpid())])
+            except OSError as e:
+                log.warning("caffeinate 启动失败：%s", e)
+        elif not on and self.caffeinate:
+            self.caffeinate.terminate()
+            self.caffeinate = None
+
+    def test_alert(self):
+        shot = None
+        try:
+            shot = keep_alert_shot(capture_now(self.cfg, LAST_SHOT), self.cfg["keep_alert_shots"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("测试告警截图失败：%s", e)
+        self.new_alert("test", "🧪 测试告警（不是真的抽查）\n点「确认」试试；不点的话 %d 秒后会 @ + 打电话"
+                       % self.cfg["ack_timeout_seconds"], shot)
 
     def answer(self, cq, text):
         try:
@@ -719,39 +812,45 @@ class Monitor:
         hours = self.cfg["heartbeat_hours"] or []
         now = datetime.datetime.now()
         key = now.strftime("%Y-%m-%d-%H")
-        if now.hour in hours and self.state.get("heartbeat") != key:
+        if self.enabled and now.hour in hours and self.state.get("heartbeat") != key:
             self.state["heartbeat"] = key
-            self.outbox.put("💓 监控运行中，" + (("当前异常：" + self.last_reason) if self.fails else "一切正常"))
+            self.outbox.put("💓 值班监控运行中，" + (("当前异常：" + self.last_reason) if self.fails else "一切正常"))
+
+    def save(self):
+        try:
+            save_state(self.state)
+        except OSError as e:
+            log.warning("保存 state.json 失败：%s", e)
 
     # ---------- 主循环
 
     def run(self):
         cfg = self.cfg
-        log.info("开始监控，每 %ss 一次，窗口=%s，电话=%s", cfg["interval_seconds"], cfg["window_owners"],
-                 cfg["call_users"] or "未配置")
-        self.outbox.put("🟢 DUD 抽查监控已启动（%s）\n群里发 /shot 截云桌面时间，/status 看状态" % socket.gethostname())
+        log.info("zf-check 启动，值班状态=%s，窗口=%s，电话=%s", "开" if self.enabled else "关",
+                 cfg["window_owners"], cfg["call_users"] or "未配置")
+        try:
+            tg_api(cfg, "setMyCommands", {"commands": BOT_COMMANDS})
+        except Exception as e:  # noqa: BLE001
+            log.warning("设置命令菜单失败：%s", e)
+        if self.enabled:
+            self.keep_display_on(True)
+        self.outbox.put("🤖 zf-check 已启动（%s）\n%s" % (socket.gethostname(), self.status_text()), markup=MENU)
+        if self.args.on and not self.enabled:
+            self.set_enabled(True, "启动参数")
         if self.args.test_alert:
-            shot = None
-            try:
-                shot = keep_alert_shot(capture_now(cfg, LAST_SHOT), cfg["keep_alert_shots"])
-            except Exception as e:  # noqa: BLE001
-                log.warning("测试告警截图失败：%s", e)
-            self.new_alert("test", "🧪 测试告警（不是真的抽查）\n点「确认」试试；不点的话 %d 秒后会催 + 打电话"
-                           % cfg["ack_timeout_seconds"], shot)
-        next_scan = 0.0
+            self.test_alert()
+        self.next_scan = 0.0
         while True:
-            if time.time() >= next_scan:
-                next_scan = time.time() + cfg["interval_seconds"]
-                self.scan()
-                self.escalate()
+            if time.time() >= self.next_scan:
+                self.next_scan = time.time() + cfg["interval_seconds"]
+                if self.enabled:
+                    self.scan()
+                    self.escalate()
+                    self.heartbeat()
                 self.outbox.flush()
-                self.heartbeat()
-                try:
-                    save_state(self.state)
-                except OSError as e:
-                    log.warning("保存 state.json 失败：%s", e)
+                self.save()
             # 等下一次扫描的这段时间，用来长轮询群里的按钮/命令
-            self.poll_updates(max(1, next_scan - time.time()))
+            self.poll_updates(max(1, min(25, self.next_scan - time.time())))
 
 
 # ================================================================ 状态
@@ -873,6 +972,7 @@ def main():
     r.add_argument("--alert-existing", action="store_true",
                    help="第一次启动时，列表里已经有的抽查也推送（默认只记下来不推）")
     r.add_argument("--test-alert", action="store_true", help="启动时发一条测试告警，用来试确认按钮和打电话")
+    r.add_argument("--on", action="store_true", help="启动后直接进入值班状态（默认保持上次的状态）")
     args = p.parse_args()
     if not args.cmd:
         p.print_help()

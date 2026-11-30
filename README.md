@@ -26,22 +26,41 @@ cp config.example.json config.json     # 填 bot_token、chat_id、call_users
 
 1. **屏幕录制权限**：系统设置 → 隐私与安全性 → 屏幕与系统录音（屏幕录制），打开「终端」，然后完全退出终端再打开。
 2. `python3 zfcheck.py windows`：确认能看到 Citrix 窗口。
-3. `python3 zfcheck.py debug`：打印识别结果，并生成 `shots/debug-clock.png`，打开看看时间截得对不对，不对就调 `clock_region`。
-4. `python3 zfcheck.py test-push`：群里收到测试消息（带时间截图）。
-5. `python3 zfcheck.py test-call`：试一下电话能不能打通。
-6. `./start.sh --test-alert`：启动监控并发一条测试告警，点「确认」试试；不点的话 3 分钟后会催 + 打电话。
-7. 以后正常启动：`./start.sh`（终端别关，可以最小化）。
+3. `python3 zfcheck.py debug`：打印识别结果，并生成 `shots/debug-clock.png`，看时间截得对不对，不对就调 `clock_region`。
+4. `python3 zfcheck.py test-push` / `python3 zfcheck.py test-call`：测推送和电话。
+5. `./start.sh`：启动。群里会收到「🤖 zf-check 已启动」和按钮菜单。
 
-## 群里能用的命令
-- `/shot`：马上截一张云桌面时间
-- `/status`：看监控状态、未确认的告警数
+## 日常使用：从 Telegram 开关
+
+程序一直挂着，**默认不监控**，只等群里的指令：
+
+| 命令 / 按钮 | 作用 |
+|---|---|
+| `/on` 🟢 开始值班 | 开始截图识别、报警、打电话；同时保持屏幕常亮 |
+| `/off` 🔴 结束值班 | 停止监控，未确认的告警也停止催促 |
+| `/shot` 📸 | 截一张云桌面右下角时间 |
+| `/status` 📋 | 看是否在值班、监控是否正常 |
+| `/test` 🧪 | 发一条测试告警（试确认按钮和打电话） |
+| `/menu` | 显示按钮菜单 |
+
+值班状态会记住：Mac 重启或程序重启后，还是之前的状态。
+
+## 开机自动启动
+
+1. 终端执行一次：`chmod +x ~/zf-check/start.sh ~/zf-check/zf-check.command`
+2. 系统设置 → 通用 → 登录项 →「登录时打开」点 **+**，选 `~/zf-check/zf-check.command`。
+3. 以后开机登录就会自动开一个终端窗口运行 zf-check，窗口可以最小化，**别关**。程序意外退出会自动重启。
+
+为什么不用 launchd 在后台跑：截图需要「屏幕录制」权限，从终端启动可以直接用终端的权限，最稳。
+
+注意：Mac 合盖会睡眠，收不到 `/on`，也没法截图。值班时屏幕要开着，Citrix 窗口在前面。
 
 ## 告警类型
 | 消息 | 什么时候 | 要确认 |
 |---|---|---|
 | 🚨 DUD 抽查 | 预览里有 `ZF-DA` / `抽查` | 是 |
 | 📩 DUD 新消息 | DUD 对话有别人发的新消息，但没认出是抽查 | 是（30 分钟内刚抽查过的除外） |
-| ⚠️ 监控异常 | 连续 4 次截不到窗口 / 识别不到文字 / 看不到 DUD 对话 | 是；恢复后自动关闭 |
+| ⚠️ 监控异常 | 值班中连续 4 次截不到窗口 / 识别不到文字 / 看不到 DUD 对话 | 是；恢复后自动关闭 |
 | ✅ / 💓 | 恢复正常、定时心跳 | 否 |
 
 ## 注意
@@ -53,6 +72,7 @@ cp config.example.json config.json     # 填 bot_token、chat_id、call_users
 | 文件 | 作用 |
 |---|---|
 | `zfcheck.py` | 主程序 |
+| `start.sh` / `zf-check.command` | 常驻启动（自动重启）/ 双击或开机启动 |
 | `zfhelper.swift` | 列窗口 / OCR / 裁剪的小工具，第一次运行时自动编译到 `bin/zfhelper` |
 | `config.json` | 配置（从 example 复制，不会提交到 git） |
 | `state.json` | 已提醒记录、未确认告警 |
