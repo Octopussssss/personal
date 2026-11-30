@@ -21,7 +21,8 @@ chmod +x "$DIR/start.sh" "$DIR/zf-check.command" 2>/dev/null
 mkdir -p "$HOME/Applications"
 rm -rf "$APP"
 
-osacompile -o "$APP" -e "do shell script \"cd \" & quoted form of \"$DIR\" & \" && nohup ./start.sh >/dev/null 2>&1 &\"" || {
+# 注意用 ; 而不是 &&：& 只作用在 nohup 这一条上，app 才能马上退出（不然会一直卡在后台）
+osacompile -o "$APP" -e "do shell script \"cd \" & quoted form of \"$DIR\" & \"; nohup ./start.sh >/dev/null 2>&1 </dev/null &\"" || {
     echo "生成 zf-check.app 失败"; exit 1; }
 # 不在 Dock 里显示图标
 /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$APP/Contents/Info.plist" 2>/dev/null
