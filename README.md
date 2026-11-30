@@ -54,7 +54,7 @@ cp config.example.json config.json     # 填 bot_token、chat_id、call_users
 ## 后台运行 / 开机自动启动
 
 ```bash
-./autostart.sh          # 生成 ~/Applications/zf-check.app 并加到登录项，按提示给它开「屏幕录制」权限
+./autostart.sh          # 生成 ~/Library/zf-check.noindex/zf-check.app（不出现在启动台）并加到登录项，按提示给它开「屏幕录制」权限
 ./autostart.sh remove   # 取消开机启动
 ./stop.sh               # 停止正在运行的 zf-check
 ```
