@@ -406,7 +406,7 @@ class Outbox:
 MENU = {"inline_keyboard": [
     [{"text": "🟢 开始值班", "callback_data": "cmd:on"}, {"text": "🔴 结束值班", "callback_data": "cmd:off"}],
     [{"text": "📸 截云桌面时间", "callback_data": "cmd:shot"}, {"text": "📋 状态", "callback_data": "cmd:status"}],
-    [{"text": "🧪 测试告警", "callback_data": "cmd:test"}],
+    [{"text": "⚙️ 值班人员", "callback_data": "set:view"}, {"text": "🧪 测试告警", "callback_data": "cmd:test"}],
 ]}
 
 BOT_COMMANDS = [
@@ -415,10 +415,21 @@ BOT_COMMANDS = [
     {"command": "shot", "description": "截一张云桌面右下角时间"},
     {"command": "status", "description": "查看状态"},
     {"command": "menu", "description": "显示按钮菜单"},
+    {"command": "duty", "description": "值班人员设置（@ 谁、给谁打电话）"},
+    {"command": "add", "description": "添加值班人员，例如 /add @username"},
+    {"command": "del", "description": "删除值班人员，例如 /del @username"},
     {"command": "test", "description": "发一条测试告警"},
 ]
 
-HELP_TEXT = "命令：/on 开始值班  /off 结束值班  /shot 截时间  /status 状态  /test 测试告警"
+HELP_TEXT = ("命令：/on 开始值班  /off 结束值班  /shot 截时间  /status 状态  /test 测试告警\n"
+             "值班人员：/duty 设置  /add @用户名  /del @用户名")
+
+USER_RE = re.compile(r"(\+\d{6,15}|@?[A-Za-z][A-Za-z0-9_]{3,31})")
+
+
+def norm_user(u):
+    u = u.strip()
+    return u if u.startswith("+") or u.startswith("@") else "@" + u
 
 KIND_LABEL = {"check": "🚨 DUD 抽查", "msg": "📩 DUD 新消息", "fail": "⚠️ 监控异常", "test": "🧪 测试告警"}
 
@@ -439,6 +450,8 @@ class Monitor:
         self.state.setdefault("seen", {})
         self.state.setdefault("alerts", {})
         self.state.setdefault("update_offset", 0)
+        if "duty" not in self.state:
+            self.state["duty"] = [{"user": norm_user(u), "call": True} for u in cfg["call_users"]]
         self.outbox = Outbox(cfg)
         self.baseline = not self.state["seen"] and not args.alert_existing
         self.pending = {}
@@ -470,8 +483,8 @@ class Monitor:
     def send_alert(self, a):
         cfg = self.cfg
         caption = a["text"]
-        if not a["silent"] and mention_text(cfg):
-            caption += "\n" + mention_text(cfg)
+        if not a["silent"] and self.mentions():
+            caption += "\n" + self.mentions()
         if a["needs_ack"]:
             caption += "\n\n%d 分钟内没人点「确认」会打电话催" % max(1, cfg["ack_timeout_seconds"] // 60)
         kb = keyboard(a["id"], a["needs_ack"])
@@ -548,13 +561,14 @@ class Monitor:
                 continue
             a["calls"] += 1
             a["last_call"] = now
-            who = mention_text(cfg)
+            who = self.mentions()
+            targets = self.call_targets()
             label = KIND_LABEL.get(a["kind"], "告警")
             self.outbox.put("📞 %s 已经 %d 分钟没人确认（第 %d/%d 次催）%s"
                             % (label, int(age // 60), a["calls"], cfg["call_max_times"],
-                               ("\n" + who) if who else "") + ("\n📞 正在打电话" if cfg["call_users"] else ""),
+                               ("\n" + who) if who else "") + ("\n📞 正在打电话" if targets else ""),
                             reply_to=a["msg_id"])
-            for u in cfg["call_users"]:
+            for u in targets:
                 try:
                     phone_call(cfg, u, cfg["call_text"])
                 except Exception as e:  # noqa: BLE001
@@ -610,16 +624,169 @@ class Monitor:
         elif action == "cmd":
             self.answer(cq, "")
             self.run_command(arg, who, msg.get("message_id"))
+        elif action == "set":
+            self.on_settings(cq, arg, frm, msg.get("message_id"))
         else:
             self.answer(cq, "")
 
     def on_message(self, m):
         if not self.right_chat(m.get("chat")):
             return
-        cmd = (m.get("text") or "").strip().split()[:1]
-        cmd = cmd[0].split("@")[0].lower() if cmd else ""
-        if cmd.startswith("/"):
-            self.run_command(cmd[1:], (m.get("from") or {}).get("first_name", ""), m.get("message_id"))
+        text = (m.get("text") or "").strip()
+        who = (m.get("from") or {}).get("first_name", "")
+        reply = m.get("reply_to_message") or {}
+        if reply and reply.get("message_id") == self.state.get("pending_add") and not text.startswith("/"):
+            self.state.pop("pending_add", None)
+            self.add_duty(USER_RE.findall(text), who)
+            return
+        parts = text.split()
+        cmd = parts[0].split("@")[0].lower() if parts else ""
+        args = " ".join(parts[1:])
+        if cmd == "/add":
+            if args:
+                self.add_duty(USER_RE.findall(args), who)
+            else:
+                self.ask_add()
+        elif cmd == "/del":
+            users = [norm_user(u) for u in USER_RE.findall(args)]
+            for u in users:
+                self.del_duty(u)
+            self.send_settings("已删除：%s" % " ".join(users) if users else "用法：/del @用户名")
+        elif cmd == "/duty":
+            self.send_settings()
+        elif cmd.startswith("/"):
+            self.run_command(cmd[1:], who, m.get("message_id"))
+
+    # ---------- 值班人员
+
+    @property
+    def duty(self):
+        return self.state.setdefault("duty", [])
+
+    def mentions(self):
+        """群里要 @ 的人：值班名单里的 @用户名；名单为空时用 config 的 mention_users / call_users。"""
+        users = [d["user"] for d in self.duty if d["user"].startswith("@")]
+        return " ".join(users) if self.duty else mention_text(self.cfg)
+
+    def call_targets(self):
+        if self.duty:
+            return [d["user"] for d in self.duty if d.get("call")]
+        return list(self.cfg["call_users"])
+
+    def find_duty(self, user):
+        for d in self.duty:
+            if d["user"].lower() == user.lower():
+                return d
+        return None
+
+    def add_duty(self, users, who=""):
+        added = []
+        for u in users:
+            u = norm_user(u)
+            if not self.find_duty(u):
+                self.duty.append({"user": u, "call": True})
+                added.append(u)
+        if added:
+            log.info("%s 添加值班人员：%s", who, added)
+            self.save()
+        self.send_settings(("已添加：%s" % " ".join(added)) if added else "没有新加的人（已经在名单里，或者格式不对）")
+
+    def del_duty(self, user):
+        d = self.find_duty(user)
+        if d:
+            self.duty.remove(d)
+            log.info("删除值班人员：%s", user)
+            self.save()
+
+    def settings_view(self, note=""):
+        lines = ["⚙️ 值班人员"]
+        if note:
+            lines.append("（%s）" % note)
+        if not self.duty:
+            lines.append("名单是空的：告警不会 @ 任何人，也不会打电话")
+        for i, d in enumerate(self.duty, 1):
+            if d["user"].startswith("+"):
+                mode = "📞 只打电话（手机号没法 @）" if d.get("call") else "🔕 不打电话（手机号没法 @，等于不提醒）"
+            else:
+                mode = "📞 @ + 打电话" if d.get("call") else "🔕 只 @，不打电话"
+            lines.append("%d. %s  %s" % (i, d["user"], mode))
+        lines.append("\n点名字切换「打电话 / 只 @」；打电话需要本人先给真正的 @CallMeBot_txtbot 发 /start")
+        rows = []
+        for d in self.duty:
+            u = d["user"]
+            rows.append([{"text": ("📞 " if d.get("call") else "🔕 ") + u, "callback_data": "set:call:" + u},
+                         {"text": "❌ 删除", "callback_data": "set:del:" + u}])
+        rows.append([{"text": "🙋 加上我", "callback_data": "set:me"},
+                     {"text": "➕ 添加", "callback_data": "set:add"}])
+        rows.append([{"text": "🔄 只留我", "callback_data": "set:only"},
+                     {"text": "🗑 清空", "callback_data": "set:clear"}])
+        rows.append([{"text": "⬅️ 返回菜单", "callback_data": "cmd:menu"}])
+        return "\n".join(lines), {"inline_keyboard": rows}
+
+    def send_settings(self, note=""):
+        text, kb = self.settings_view(note)
+        self.outbox.put(text, markup=kb)
+
+    def edit_settings(self, message_id, note=""):
+        text, kb = self.settings_view(note)
+        try:
+            tg_api(self.cfg, "editMessageText", {"chat_id": self.cfg["chat_id"], "message_id": message_id,
+                                                 "text": text, "reply_markup": kb})
+        except TgError as e:
+            if "not modified" not in str(e):
+                log.warning("更新设置菜单失败：%s", e)
+                self.send_settings(note)
+
+    def ask_add(self):
+        try:
+            r = tg_api(self.cfg, "sendMessage", {
+                "chat_id": self.cfg["chat_id"],
+                "text": "回复这条消息，输入要添加的值班人员用户名（多个用空格隔开），例如：@han20211 @abc_123",
+                "reply_markup": {"force_reply": True, "input_field_placeholder": "@用户名"}})
+            self.state["pending_add"] = r["message_id"]
+        except TgError as e:
+            log.warning("发送添加提示失败：%s", e)
+
+    def on_settings(self, cq, arg, frm, message_id):
+        sub, _, user = arg.partition(":")
+        me = ("@" + frm["username"]) if frm.get("username") else None
+        if sub in ("me", "only") and not me:
+            self.answer(cq, "你的 Telegram 还没设置用户名，没法被 @。先到 设置 → 用户名 设一个", alert=True)
+            return
+        if sub == "view":
+            self.answer(cq, "")
+            self.send_settings()
+            return
+        if sub == "add":
+            self.answer(cq, "")
+            self.ask_add()
+            return
+        note = ""
+        if sub == "me":
+            if self.find_duty(me):
+                note = "%s 已经在名单里" % me
+            else:
+                self.duty.append({"user": me, "call": True})
+                note = "已添加 %s" % me
+        elif sub == "only":
+            keep = self.find_duty(me) or {"user": me, "call": True}
+            self.state["duty"] = [keep]
+            note = "现在只有 %s 值班" % me
+        elif sub == "del":
+            self.del_duty(user)
+            note = "已删除 %s" % user
+        elif sub == "call":
+            d = self.find_duty(user)
+            if d:
+                d["call"] = not d.get("call")
+                note = "%s：%s" % (user, "@ + 打电话" if d["call"] else "只 @，不打电话")
+        elif sub == "clear":
+            self.state["duty"] = []
+            note = "已清空"
+        log.info("值班人员设置（%s）：%s", frm.get("first_name", ""), note)
+        self.save()
+        self.answer(cq, note)
+        self.edit_settings(message_id, note)
 
     def run_command(self, cmd, who, reply_to):
         if cmd in ("on", "start_duty"):
@@ -643,8 +810,8 @@ class Monitor:
             head = "🟠 值班中，但监控异常：" + self.last_reason
         else:
             head = "🟢 值班中，监控正常"
-        return "📋 %s\n值班开始：%s\n上次正常扫描：%s\n未确认告警：%d 条" % (
-            head, hhmm(self.state.get("enabled_at")) if self.enabled else "-",
+        return "📋 %s\n值班人员：%s\n值班开始：%s\n上次正常扫描：%s\n未确认告警：%d 条" % (
+            head, self.mentions() or "（没设置）", hhmm(self.state.get("enabled_at")) if self.enabled else "-",
             hhmm(self.last_ok) if self.last_ok else "-", len(open_))
 
     @property
@@ -696,9 +863,10 @@ class Monitor:
         self.new_alert("test", "🧪 测试告警（不是真的抽查）\n点「确认」试试；不点的话 %d 秒后会 @ + 打电话"
                        % self.cfg["ack_timeout_seconds"], shot)
 
-    def answer(self, cq, text):
+    def answer(self, cq, text, alert=False):
         try:
-            tg_api(self.cfg, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": text})
+            tg_api(self.cfg, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": text[:190],
+                                                     "show_alert": alert})
         except TgError as e:
             log.warning("answerCallbackQuery 失败：%s", e)
 
@@ -827,7 +995,7 @@ class Monitor:
     def run(self):
         cfg = self.cfg
         log.info("zf-check 启动，值班状态=%s，窗口=%s，电话=%s", "开" if self.enabled else "关",
-                 cfg["window_owners"], cfg["call_users"] or "未配置")
+                 cfg["window_owners"], self.call_targets() or "未配置")
         try:
             tg_api(cfg, "setMyCommands", {"commands": BOT_COMMANDS})
         except Exception as e:  # noqa: BLE001
@@ -945,9 +1113,11 @@ def cmd_test_push(cfg, args):
 
 
 def cmd_test_call(cfg, args):
-    if not cfg["call_users"]:
-        sys.exit("config.json 的 call_users 是空的，例如填 [\"@your_username\"]")
-    for u in cfg["call_users"]:
+    duty = load_state().get("duty")
+    targets = [d["user"] for d in duty if d.get("call")] if duty else cfg["call_users"]
+    if not targets:
+        sys.exit("没有要打电话的人：在群里 /duty 添加值班人员，或者在 config.json 的 call_users 里填")
+    for u in targets:
         print("打给 %s ……" % u)
         print("  结果：%s" % ("CallMeBot 已接受" if phone_call(cfg, u, "这是测试电话。" + cfg["call_text"]) else "失败，看上面的报错"))
     print("如果没接到：确认这个账号给 @CallMeBot_txtbot 发过 /start；免费服务有时会排队几十秒。")

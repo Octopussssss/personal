@@ -42,8 +42,11 @@ cp config.example.json config.json     # 填 bot_token、chat_id、call_users
 | `/status` 📋 | 看是否在值班、监控是否正常 |
 | `/test` 🧪 | 发一条测试告警（试确认按钮和打电话） |
 | `/menu` | 显示按钮菜单 |
+| `/duty` ⚙️ 值班人员 | 值班人员名单：告警时 @ 谁、超时给谁打电话。按钮可以「加上我」「添加」「删除」「只留我」「清空」，点名字切换打电话 / 只 @ |
+| `/add @a @b` / `/del @a` | 直接用命令增删值班人员 |
 
-值班状态会记住：Mac 重启或程序重启后，还是之前的状态。
+值班状态和值班人员名单都会记住（存在 `state.json`），重启后不变。名单第一次会从 config 的 `call_users` 导入，之后以群里设置为准。
+被 @ 的人要在群里、要有 Telegram 用户名；要接电话的人要先给真正的 @CallMeBot_txtbot 发 /start。
 
 ## 后台运行 / 开机自动启动
 
