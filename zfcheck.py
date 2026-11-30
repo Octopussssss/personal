@@ -343,9 +343,10 @@ def phone_call(cfg, user, text):
     body = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", r.stdout)
     body = re.sub(r"<[^>]+>", " ", body)
     body = re.sub(r"\s+", " ", body).strip()
-    m = re.search(r"(ERROR.*|Call to .*|.*[Qq]ueue.*)", body)
-    msg = (m.group(1) if m else body or r.stderr.strip())[:200]
-    ok = r.returncode == 0 and "ERROR" not in body
+    m = re.search(r"((?:ERROR|Checking Authorization|Call to).*|.*[Qq]ueue.*)", body)
+    msg = (m.group(1) if m else body or r.stderr.strip())[:300]
+    bad = re.search(r"ERROR|not authorized|not found|UserID:\s*-1", body, re.I)
+    ok = r.returncode == 0 and not bad
     (log.info if ok else log.warning)("打电话给 %s：%s", user, msg)
     return ok
 
