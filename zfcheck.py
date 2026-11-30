@@ -115,7 +115,16 @@ def load_config():
     cfg = dict(DEFAULTS)
     if os.path.exists(CONFIG_PATH):
         with open(CONFIG_PATH, encoding="utf-8") as f:
-            user = json.load(f)
+            raw = f.read()
+        try:
+            user = json.loads(raw)
+        except ValueError as e:
+            lines = raw.splitlines()
+            ln = getattr(e, "lineno", 0)
+            bad = lines[ln - 1] if 0 < ln <= len(lines) else ""
+            sys.exit("config.json 格式不对（第 %s 行第 %s 列）：\n  %s\n  %s^\n"
+                     "常见原因：字符串没加英文双引号、用了中文/弯引号、行末少了或多了逗号。"
+                     % (ln, getattr(e, "colno", "?"), bad, " " * max(0, getattr(e, "colno", 1) - 1)))
         cfg.update({k: v for k, v in user.items() if not k.startswith("_")})
     return cfg
 
